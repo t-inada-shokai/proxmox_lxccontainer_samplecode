@@ -1,0 +1,25 @@
+# Ansibleのtemplateで /opt/step-ca/docker-compose.yml に展開される
+services:
+  step-ca:
+    image: docker.io/smallstep/step-ca:{{ step_ca_version }}
+    container_name: step-ca
+    restart: unless-stopped
+    ports:
+      # LXCの443番で受ける(CAのURLに :9000 を付けずに済む)
+      - "{{ ca_host_port }}:9000"
+    volumes:
+      # 証明書・設定・秘密鍵・DBは、すべてこのディレクトリに置く(コンテナ内の step ユーザ=UID 1000 が読み書きする)
+      - {{ step_dir }}:/home/step
+    stop_grace_period: 30s
+{% if ca_extra_hosts | length > 0 %}
+    # ACMEのhttp-01検証で、CAが引けるようにするホスト名(ホスト名:IP)
+    extra_hosts:
+{% for h in ca_extra_hosts %}
+      - "{{ h }}"
+{% endfor %}
+{% endif %}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

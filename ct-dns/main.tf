@@ -1,0 +1,122 @@
+terraform {
+  required_providers {
+    proxmox = {
+      source  = "bpg/proxmox"
+      version = "~> 0.60.1"
+    }
+  }
+}
+
+# -----------------------------------------------------------------------------
+# 接続設定
+# エンドポイントは 00_common.auto.tfvars.json
+# APIトークンは 01_apitoken.auto.tfvars.json
+# (または環境変数 TF_VAR_pm_api_token)で渡す
+# -----------------------------------------------------------------------------
+provider "proxmox" {
+  endpoint  = var.pm_settings.endpoint
+  api_token = var.pm_api_token
+  insecure  = var.pm_settings.insecure
+}
+
+# -----------------------------------------------------------------------------
+# コンテナ設定
+# -----------------------------------------------------------------------------
+
+locals {
+  ssh_public_key = coalesce(var.node_settings.ssh_public_key, trimspace(file("~/.ssh/id_ed25519.pub")))
+  is_dhcp = var.lxc_settings.net.ip_address == "dhcp"
+  static_ip = local.is_dhcp ? null : split("/", var.lxc_settings.net.ip_address)[0]
+  target_host = local.static_ip # DHCPで決まるIPを使うには、ここで coalesce(local.static_ip, <DHCPで決まったIP>) にする
+}
+
+resource "proxmox_virtual_environment_container" "lxc" {
+  node_name     = var.node_settings.node_name
+  vm_id         = var.lxc_settings.vm_id
+  description   = var.lxc_settings.description
+  unprivileged  = true
+  start_on_boot = false
+  started       = true
+
+  cpu {
+    cores = var.performance_settings.cpu_cores
+  }
+
+  memory {
+    dedicated = var.performance_settings.memory_mb
+    swap      = 512
+  }
+
+  features {
+  }
+
+  operating_system {
+    template_file_id = var.node_settings.template_file_id
+    type             = "ubuntu"
+  }
+
+  # ボリューム1: ルートファイルシステム
+  disk {
+    datastore_id = var.node_settings.datastore_id
+    size         = var.performance_settings.hdd_size
+  }
+
+  network_interface {
+    name     = "veth0"
+    bridge   = "vmbr0"
+    firewall = var.performance_settings.net_firewall
+  }
+
+  initialization {
+    hostname = var.lxc_settings.hostname
+
+    user_account {
+      keys = [local.ssh_public_key]
+    }
+
+    ip_config {
+      ipv4 {
+        address = var.lxc_settings.net.ip_address
+        gateway = local.is_dhcp ? null : var.lxc_settings.net.ip_gateway
+      }
+    }
+
+    dns {
+      servers = var.lxc_settings.net.ip_dns
+      domain = var.lxc_settings.net.ip_domain
+    }
+  }
+
+  lifecycle {
+    prevent_destroy = true
+
+    ignore_changes = [
+      operating_system,
+      unprivileged,
+      initialization[0].user_account,
+    ]
+  }
+}
+
+# --- Ansible用の生成ファイル ---
+resource "local_file" "inventory" {
+  filename = "${path.module}/generated/inventory.ini"
+  content = <<-EOT
+    # OpenTofuが生成(手で編集しない)
+    [target]
+    ${local.target_host} ansible_user=root
+
+    [target:vars]
+    ansible_ssh_common_args='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
+    ansible_python_interpreter=/usr/bin/python3
+  EOT
+  file_permission = "0644"
+  directory_permission = "0755"
+}
+
+resource "local_file" "ansible_vars" {
+  filename = "${path.module}/generated/vars.yaml"
+  content = yamlencode({ container_ip = local.target_host })
+  file_permission = "0644"
+  directory_permission = "0755"
+}

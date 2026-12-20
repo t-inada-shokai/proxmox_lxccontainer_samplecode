@@ -1,0 +1,36 @@
+# Ansibleが生成(手で編集しない)
+[Unit]
+Description=Node.js app {{ app_name }} (ct-nodesv)
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor={{ data_dir }}
+
+[Service]
+Type=simple
+User={{ app_user }}
+Group={{ app_user }}
+WorkingDirectory={{ app_dir }}/current
+EnvironmentFile=-{{ env_file }}
+Environment=NODE_ENV=production
+Environment=HOME={{ app_home }}
+Environment=npm_config_cache={{ app_home }}/.npm
+Environment=npm_config_update_notifier=false
+Environment=HOST=127.0.0.1
+Environment=PORT={{ app_port }}
+Environment=DATA_DIR={{ data_dir }}
+# 私設CAのルートを含むシステムの信頼ストア(社内の HTTPS を呼ぶとき用)
+Environment=NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+ExecStart=/usr/bin/npm start
+Restart=on-failure
+RestartSec=3
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+# ソース(リリース)は読み取り専用。書けるのはデータと npm のキャッシュだけ
+ReadOnlyPaths={{ app_dir }}
+ReadWritePaths={{ data_dir }} {{ app_home }}
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,589 @@
+---
+# Node.js アプリ 1 つを動かす LXC の構築(ct-nodesv-* 共通)
+#
+# 通常は ./nodeapp deploy <環境> から呼ばれる。手で実行する場合:
+#   ansible-playbook -i generated/<環境>/inventory.ini ansible-playbook.yaml -e nodeapp_env=<環境>
+#   (generated/<環境>/ は tofu apply で作られる)
+#
+# 構成:
+#   ソース: このリポジトリの app/(ct-controller 上)。AI が書いたコードをここに置く
+#   スマホ/PC --HTTPS(443)--> nginx --> 127.0.0.1:<port>(Node.js、systemd: <アプリ名>.service)
+#                                          画面(ビルド結果)も API も Node.js が配る
+#   リリース: /opt/<アプリ名>/releases/<ソースのハッシュ>/ に展開・ビルドし、/opt/<アプリ名>/current を付け替える
+#             起動確認に失敗したら、前のリリース(/opt/<アプリ名>/previous)に戻す
+#   データ:   /var/data/<アプリ名>(データ用マウントポイント。環境変数 DATA_DIR で渡す)
+#   HTTPS:    私設CA(step-ca)から certbot(webroot / http-01)で証明書を取る
+#
+# app/ の規約(AI に渡す):
+#   - app/package.json と package-lock.json。`npm start` で起動、ビルドが要るなら scripts.build
+#   - 待ち受けは環境変数 PORT と HOST。データは DATA_DIR にだけ書く
+#   - (任意)app/nodeapp.json の healthPath(既定 /)
+#
+# 前提:
+#   - tofu apply 済みで、コンテナが起動している
+#   - <hostname>.<ip_domain> が DNS に登録済み(nodeapp が entry-dns.sh -a で登録する)
+#   - env/<環境>.tfvars.json の service_settings に app.name、tls.ca_root_file、tls.acme_directory_url がある
+
+- name: Node.js アプリの LXC(nginx + 私設CA の HTTPS + systemd)
+  hosts: target
+  gather_facts: false
+
+  vars_files:
+    - "env/{{ nodeapp_env }}.tfvars.json"        # lxc_settings, service_settings など
+    - "generated/{{ nodeapp_env }}/vars.yaml"    # OpenTofu が生成した値(container_ip)
+
+  vars:
+    svc: "{{ service_settings | default({}) }}"
+    app: "{{ svc.app | default({}) }}"
+    tls: "{{ svc.tls | default({}) }}"
+
+    app_name: "{{ app.name }}"
+    app_port: "{{ app.port | default(3000) }}"
+    node_major: "{{ svc.node_major | default(26) }}"
+    keep_releases: "{{ app.keep_releases | default(3) | int }}"
+    legacy_paths: "{{ app.legacy_paths | default([]) }}"
+
+    # controller 上のソース
+    app_src: "{{ playbook_dir }}/app"
+    nodeapp_json_path: "{{ playbook_dir }}/app/nodeapp.json"
+    nodeapp_json: "{{ lookup('ansible.builtin.file', nodeapp_json_path, errors='ignore') | default('{}', true) | from_json }}"
+    health_path: "{{ nodeapp_json.healthPath | default('/') }}"
+
+    # 私設CAのルート証明書。相対パスは、プレイブックのあるフォルダから
+    ca_root_raw: "{{ tls.ca_root_file | default('') | expanduser }}"
+    ca_root_file: >-
+      {{ '' if ca_root_raw | length == 0
+         else (ca_root_raw if ca_root_raw.startswith('/') else playbook_dir ~ '/' ~ ca_root_raw) }}
+    acme_directory_url: "{{ tls.acme_directory_url | default('') }}"
+
+    # --- 固定の値 ---
+    fqdn: "{{ lxc_settings.hostname }}.{{ lxc_settings.net.ip_domain | default('') }}"
+    app_user: "{{ app_name }}"
+    app_home: "/var/lib/{{ app_name }}"
+    app_dir: "/opt/{{ app_name }}"
+    releases_dir: "/opt/{{ app_name }}/releases"
+    data_dir: "/var/data/{{ app_name }}"
+    env_file: "/etc/{{ app_name }}/env"
+    app_secret_env_src: "{{ playbook_dir }}/env/{{ nodeapp_env }}.app.secret.env"
+    webroot: /var/www/certbot
+    npm_env:
+      HOME: "{{ app_home }}"
+      npm_config_cache: "{{ app_home }}/.npm"
+      npm_config_update_notifier: "false"
+      npm_config_fund: "false"
+      npm_config_audit: "false"
+
+  tasks:
+    # tofu apply 直後はSSHが未起動のことがあるため、接続できるまで待つ
+    - name: SSH接続が可能になるまで待つ
+      ansible.builtin.wait_for_connection:
+        timeout: 120
+
+    # =========================================================================
+    # 0. 設定値と前提の確認(何も変更しない)
+    # =========================================================================
+    - name: 設定値を確認する
+      ansible.builtin.assert:
+        that:
+          - nodeapp_env is defined
+          - app_name is match('^[a-z][a-z0-9-]{0,30}[a-z0-9]$')
+          - lxc_settings.net.ip_domain is defined
+          - lxc_settings.net.ip_domain | length > 0
+          - ca_root_file | length > 0
+          - acme_directory_url | length > 0
+        fail_msg: >-
+          次を確認してください。-e nodeapp_env=<環境> を付けていること。
+          service_settings.app.name(英小文字・数字・ハイフン)、lxc_settings.net.ip_domain、
+          service_settings の tls.ca_root_file / tls.acme_directory_url が指定されていること。
+        quiet: true
+
+    - name: (controller) app/package.json を読む
+      delegate_to: localhost
+      ansible.builtin.set_fact:
+        app_pkg: "{{ lookup('ansible.builtin.file', app_src ~ '/package.json') | from_json }}"
+
+    - name: (controller) 私設CAのルート証明書があることを確認する
+      delegate_to: localhost
+      ansible.builtin.stat:
+        path: "{{ ca_root_file }}"
+      register: ca_root_stat
+
+    - name: app/ が規約を満たし、証明書があることを確認する
+      ansible.builtin.assert:
+        that:
+          - "'start' in (app_pkg.scripts | default({}))"
+          - ca_root_stat.stat.exists
+        fail_msg: >-
+          app/package.json の scripts に start が無いか、{{ ca_root_file }} がありません。
+        quiet: true
+
+    - name: データ用ボリューム(/var/data)がマウントされていることを確認する
+      ansible.builtin.command: mountpoint -q /var/data
+      changed_when: false
+      failed_when: mount_check.rc != 0
+      register: mount_check
+
+    - name: FQDN がこのコンテナのIPに解決できることを確認する(entry-dns.sh -a が必要)
+      ansible.builtin.command: "getent ahostsv4 {{ fqdn }}"
+      register: fqdn_resolve
+      changed_when: false
+      failed_when: fqdn_resolve.rc != 0 or (container_ip not in fqdn_resolve.stdout)
+
+    # =========================================================================
+    # 1. パッケージ
+    # =========================================================================
+    - name: 基本パッケージをインストールする
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - python3-debian   # deb822_repository に必要
+          - nginx
+          - certbot
+          - build-essential  # ネイティブモジュール(better-sqlite3 など)のビルド済みバイナリが取れない場合の予備
+          - python3
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: 私設CAのルート証明書を配置する
+      ansible.builtin.copy:
+        src: "{{ ca_root_file }}"
+        dest: /usr/local/share/ca-certificates/private-root-ca.crt
+        owner: root
+        group: root
+        mode: "0644"
+      register: ca_root_copy
+
+    - name: 私設CAのルート証明書を、システムの信頼ストアに反映する
+      ansible.builtin.command: update-ca-certificates
+      changed_when: true
+      when: ca_root_copy.changed
+
+    - name: NodeSource のaptリポジトリを追加する(メジャー版は service_settings.node_major)
+      ansible.builtin.deb822_repository:
+        name: nodesource
+        types: deb
+        uris: "https://deb.nodesource.com/node_{{ node_major }}.x"
+        suites: nodistro
+        components: main
+        signed_by: https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key
+        state: present
+      register: nodesource_repo
+
+    - name: Ubuntu 標準の nodejs より NodeSource を優先する
+      ansible.builtin.copy:
+        dest: /etc/apt/preferences.d/nodesource
+        content: |
+          Package: nodejs
+          Pin: origin deb.nodesource.com
+          Pin-Priority: 600
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: aptのキャッシュを更新する(リポジトリを追加・変更した場合)
+      ansible.builtin.apt:
+        update_cache: true
+      when: nodesource_repo.changed
+
+    # メジャー版を上げたとき(例: 22 -> 26)は、リポジトリが変わるので latest で入れ替える
+    - name: Node.js をインストールする
+      ansible.builtin.apt:
+        name: nodejs
+        state: "{{ 'latest' if nodesource_repo.changed else 'present' }}"
+
+    - name: Node.js のメジャー版を確認する
+      ansible.builtin.command: node --version
+      register: node_version
+      changed_when: false
+      failed_when: not node_version.stdout.startswith('v' ~ node_major ~ '.')
+
+    # =========================================================================
+    # 2. アプリ用のユーザーとフォルダ
+    # =========================================================================
+    - name: アプリ用のユーザーを作成する
+      ansible.builtin.user:
+        name: "{{ app_user }}"
+        system: true
+        shell: /usr/sbin/nologin
+        home: "{{ app_home }}"
+        create_home: true
+
+    - name: アプリのフォルダを作成する
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ app_dir }}", owner: "{{ app_user }}", group: "{{ app_user }}", mode: "0755" }
+        - { path: "{{ releases_dir }}", owner: "{{ app_user }}", group: "{{ app_user }}", mode: "0755" }
+        - { path: "{{ app_home }}/.npm", owner: "{{ app_user }}", group: "{{ app_user }}", mode: "0700" }
+        - { path: "{{ data_dir }}", owner: "{{ app_user }}", group: "{{ app_user }}", mode: "0750" }
+        - { path: "/etc/{{ app_name }}", owner: root, group: "{{ app_user }}", mode: "0750" }
+
+    - name: アプリの環境変数(秘密を含む。env/<環境>.app.secret.env から)
+      ansible.builtin.copy:
+        src: "{{ app_secret_env_src }}"
+        dest: "{{ env_file }}"
+        owner: root
+        group: "{{ app_user }}"
+        mode: "0640"
+      when: app_secret_env_src is file
+      notify: restart app
+
+    - name: アプリの環境変数(無い場合は空のファイル)
+      ansible.builtin.copy:
+        content: "# env/{{ nodeapp_env }}.app.secret.env がありません\n"
+        dest: "{{ env_file }}"
+        owner: root
+        group: "{{ app_user }}"
+        mode: "0640"
+        force: false
+      when: app_secret_env_src is not file
+
+    # =========================================================================
+    # 3. リリースの展開とビルド
+    #    controller 上の app/ を tar.gz にして送る。ソースのハッシュをリリース名にするので、
+    #    同じソースなら展開・ビルドはスキップされる。
+    # =========================================================================
+    - name: 今のリリースを調べる
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/current"
+      register: current_link
+
+    - name: 前のリリース(previous)を調べる
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/previous"
+      register: previous_link
+
+    - name: ソースを送ってビルドする
+      block:
+        - name: (controller) アーカイブの一時ファイルを作る
+          delegate_to: localhost
+          ansible.builtin.tempfile:
+            state: file
+            suffix: ".{{ app_name }}-src.tgz"
+          register: src_tgz
+
+        # 同じ内容なら、同じハッシュになるようにする(並び順・時刻・所有者を固定)
+        - name: (controller) app/ を tar.gz にまとめ、ハッシュを求める
+          delegate_to: localhost
+          ansible.builtin.shell: |
+            set -o pipefail
+            tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner \
+                --exclude=node_modules --exclude=dist --exclude=.git \
+                --exclude='*.db' --exclude='*.db-*' --exclude='*.log' --exclude=.env \
+                --exclude=.nodeapp-built \
+                -C "{{ app_src }}" -cf - . | gzip -n > "{{ src_tgz.path }}"
+            sha256sum "{{ src_tgz.path }}" | cut -c1-12
+          args:
+            executable: /bin/bash
+          register: src_sum
+          changed_when: false
+
+        - name: リリース名を決める
+          ansible.builtin.set_fact:
+            release_dir: "{{ releases_dir }}/{{ src_sum.stdout | trim }}"
+
+        - name: このリリースがビルド済みかを調べる
+          ansible.builtin.stat:
+            path: "{{ release_dir }}/.nodeapp-built"
+          register: built_marker
+
+        - name: 展開とビルド
+          when: not built_marker.stat.exists or (app.force_rebuild | default(false) | bool)
+          block:
+            - name: 作りかけのリリースを消す
+              ansible.builtin.file:
+                path: "{{ release_dir }}"
+                state: absent
+
+            - name: リリースのフォルダを作成する
+              ansible.builtin.file:
+                path: "{{ release_dir }}"
+                state: directory
+                owner: "{{ app_user }}"
+                group: "{{ app_user }}"
+                mode: "0755"
+
+            - name: ソースを展開する
+              ansible.builtin.unarchive:
+                src: "{{ src_tgz.path }}"
+                dest: "{{ release_dir }}"
+                owner: "{{ app_user }}"
+                group: "{{ app_user }}"
+                extra_opts: [--no-same-owner]
+
+            - name: package-lock.json の有無を確認する
+              ansible.builtin.stat:
+                path: "{{ release_dir }}/package-lock.json"
+              register: lockfile
+
+            # ビルドに開発用パッケージ(vite, typescript 等)が要るので、ここでは --omit=dev を付けない
+            - name: 依存パッケージをインストールする(lock があれば npm ci)
+              ansible.builtin.command:
+                argv: "{{ ['runuser', '-u', app_user, '--', 'npm'] + (['ci'] if lockfile.stat.exists else ['install']) }}"
+                chdir: "{{ release_dir }}"
+              environment: "{{ npm_env }}"
+              changed_when: true
+
+            - name: ビルドする(scripts.build がある場合)
+              ansible.builtin.command:
+                argv: [runuser, -u, "{{ app_user }}", --, npm, run, build]
+                chdir: "{{ release_dir }}"
+              environment: "{{ npm_env | combine({'NODE_OPTIONS': '--max-old-space-size=768'}) }}"
+              when: "'build' in (app_pkg.scripts | default({}))"
+              changed_when: true
+
+            - name: 開発用の依存パッケージを外す
+              ansible.builtin.command:
+                argv: [runuser, -u, "{{ app_user }}", --, npm, prune, --omit=dev]
+                chdir: "{{ release_dir }}"
+              environment: "{{ npm_env }}"
+              changed_when: true
+
+            # 最後に書く(途中で失敗したら、次回の実行でやり直しになる)
+            - name: ビルド済みの印を書く
+              ansible.builtin.copy:
+                content: "{{ src_sum.stdout | trim }}\n"
+                dest: "{{ release_dir }}/.nodeapp-built"
+                owner: "{{ app_user }}"
+                group: "{{ app_user }}"
+                mode: "0644"
+      always:
+        - name: (controller) アーカイブの一時ファイルを削除する
+          delegate_to: localhost
+          ansible.builtin.file:
+            path: "{{ src_tgz.path }}"
+            state: absent
+          when: src_tgz.path is defined
+
+    # =========================================================================
+    # 4. systemd のサービス
+    # =========================================================================
+    - name: systemd のサービスを配置する
+      ansible.builtin.template:
+        src: templates/app.service.j2
+        dest: "/etc/systemd/system/{{ app_name }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+      register: app_unit
+
+    - name: systemd に読み込ませる
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: app_unit.changed
+
+    # =========================================================================
+    # 5. 切り替えと起動確認(失敗したら前のリリースに戻す)
+    # =========================================================================
+    - name: リリースを切り替えて起動する
+      block:
+        - name: 前のリリースを覚えておく
+          ansible.builtin.file:
+            src: "{{ current_link.stat.lnk_source }}"
+            dest: "{{ app_dir }}/previous"
+            state: link
+            force: true
+          when:
+            - current_link.stat.exists
+            - current_link.stat.lnk_source != release_dir
+
+        - name: current を新しいリリースに付け替える
+          ansible.builtin.file:
+            src: "{{ release_dir }}"
+            dest: "{{ app_dir }}/current"
+            state: link
+            force: true
+          register: switch_release
+
+        - name: アプリを有効にして(再)起動する
+          ansible.builtin.systemd_service:
+            name: "{{ app_name }}"
+            enabled: true
+            state: "{{ 'restarted' if (switch_release.changed or app_unit.changed or (built_marker is defined and not built_marker.stat.exists)) else 'started' }}"
+
+        - name: アプリが応答することを確認する(Node.js に直接)
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ app_port }}{{ health_path }}"
+            status_code: [200, 204, 301, 302, 303, 307, 308]
+          register: health
+          retries: 20
+          delay: 3
+          until: health is succeeded
+
+      rescue:
+        - name: アプリのログ(末尾)を取る
+          ansible.builtin.command: "journalctl -u {{ app_name }} -n 40 --no-pager"
+          register: app_log
+          changed_when: false
+          failed_when: false
+
+        - name: アプリのログ(末尾)を表示する
+          ansible.builtin.debug:
+            var: app_log.stdout_lines
+
+        - name: 前のリリースに戻す
+          ansible.builtin.file:
+            src: "{{ current_link.stat.lnk_source }}"
+            dest: "{{ app_dir }}/current"
+            state: link
+            force: true
+          when: current_link.stat.exists and current_link.stat.lnk_source != release_dir
+
+        - name: previous も元に戻す
+          ansible.builtin.file:
+            src: "{{ previous_link.stat.lnk_source }}"
+            dest: "{{ app_dir }}/previous"
+            state: link
+            force: true
+          when: previous_link.stat.exists and previous_link.stat.lnk_source is defined
+
+        - name: 前のリリースで起動し直す
+          ansible.builtin.systemd_service:
+            name: "{{ app_name }}"
+            state: restarted
+          when: current_link.stat.exists and current_link.stat.lnk_source != release_dir
+          failed_when: false
+
+        - name: 失敗として終わる
+          ansible.builtin.fail:
+            msg: >-
+              新しいリリース({{ release_dir }})は起動確認に失敗しました。
+              {{ '前のリリースに戻しました。' if (current_link.stat.exists and current_link.stat.lnk_source != release_dir) else '戻せる前のリリースはありません。' }}
+
+    # =========================================================================
+    # 6. nginx と HTTPS
+    #    先に80番(ACME用)だけの設定で certbot を実行し、証明書ができてから443番の設定を入れる。
+    # =========================================================================
+    - name: 以前の構成の残り(service_settings.app.legacy_paths)を削除する
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ legacy_paths }}"
+      notify: reload nginx
+
+    - name: nginx の既定サイトを無効にする
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: reload nginx
+
+    - name: ACME(http-01)用のフォルダを作成する
+      ansible.builtin.file:
+        path: "{{ webroot }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: nginx の80番の設定(ACME用と、HTTPSへのリダイレクト)を配置する
+      ansible.builtin.template:
+        src: templates/nginx-acme.conf.j2
+        dest: /etc/nginx/conf.d/00-acme.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: reload nginx
+
+    - name: nginx の設定を検査する
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: nginx を有効化して起動する
+      ansible.builtin.systemd_service:
+        name: nginx
+        enabled: true
+        state: started
+
+    - name: 80番の設定を反映する
+      ansible.builtin.meta: flush_handlers
+
+    - name: 私設CAから証明書を取得する(取得済みならスキップ)
+      ansible.builtin.command:
+        cmd: >-
+          certbot certonly --webroot -w {{ webroot }} -d {{ fqdn }}
+          --server {{ acme_directory_url }}
+          --non-interactive --agree-tos --register-unsafely-without-email --no-eff-email
+        creates: "/etc/letsencrypt/live/{{ fqdn }}/fullchain.pem"
+      environment:
+        REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+
+    - name: 証明書の更新後に nginx をリロードするフックを配置する
+      ansible.builtin.copy:
+        content: |
+          #!/bin/sh
+          systemctl reload nginx
+        dest: /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: 証明書の自動更新(certbot.timer)を有効にする
+      ansible.builtin.systemd_service:
+        name: certbot.timer
+        enabled: true
+        state: started
+
+    - name: nginx の443番の設定(Node.js への転送)を配置する
+      ansible.builtin.template:
+        src: templates/nginx-app.conf.j2
+        dest: /etc/nginx/conf.d/10-app.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: reload nginx
+
+    - name: nginx の設定を検査する
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: 443番の設定を反映する
+      ansible.builtin.meta: flush_handlers
+
+    # =========================================================================
+    # 7. 後片付けと動作確認
+    # =========================================================================
+    - name: リリースの一覧を取る
+      ansible.builtin.find:
+        paths: "{{ releases_dir }}"
+        file_type: directory
+      register: releases
+
+    - name: 古いリリースを削除する(current と previous と、新しい順に keep_releases 個は残す)
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ (releases.files | sort(attribute='mtime', reverse=true))[keep_releases | int:] }}"
+      loop_control:
+        label: "{{ item.path }}"
+      when: item.path not in [release_dir, current_link.stat.lnk_source | default('')]
+
+    - name: HTTPS で応答することを確認する(証明書の検証あり)
+      ansible.builtin.uri:
+        url: "https://{{ fqdn }}{{ health_path }}"
+        status_code: [200, 204, 301, 302, 303, 307, 308]
+      register: https_check
+      retries: 5
+      delay: 2
+      until: https_check is succeeded
+
+    - name: 結果を表示する
+      ansible.builtin.debug:
+        msg: "{{ app_name }} を公開しました: https://{{ fqdn }}/ (リリース {{ release_dir | basename }})"
+
+  handlers:
+    - name: restart app
+      ansible.builtin.systemd_service:
+        name: "{{ app_name }}"
+        state: restarted
+
+    - name: reload nginx
+      ansible.builtin.systemd_service:
+        name: nginx
+        state: reloaded

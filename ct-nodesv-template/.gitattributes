@@ -1,0 +1,7 @@
+TESTMESSAGE.* filter=git-crypt diff=git-crypt
+01_apitoken.secret.auto.tfvars.json filter=git-crypt diff=git-crypt
+terraform.tfstate* filter=git-crypt diff=git-crypt
+.acl_stores.jsonl text eol=lf
+# nodeapp(環境ごとの API トークン、アプリの秘密の環境変数、workspace ごとの state)
+*.secret.* filter=git-crypt diff=git-crypt
+terraform.tfstate.d/** filter=git-crypt diff=git-crypt

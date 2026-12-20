@@ -1,0 +1,9 @@
+.continue*.acl_stores.jsonl
+.terraform/
+.nodeapp-plan
+
+# 開発用のDB・ビルド成果物(コンテナには送らない)
+*.db
+*.db-*
+node_modules/
+dist/

@@ -1,0 +1,16 @@
+# git-crypt で暗号化する対象(秘密情報)。このファイル自体は暗号化しない。
+# 追加・変更したら `git-crypt status` で確認する(先にこのファイルをコミットしてから、秘密情報を add する)。
+
+# Proxmox APIトークンなど(*.secret.* の名前にしたファイル)
+*.secret.* filter=git-crypt diff=git-crypt
+
+# OpenTofuのstate(トークンやパスワードが入ることがある。gitで管理する場合)
+terraform.tfstate filter=git-crypt diff=git-crypt
+terraform.tfstate.backup filter=git-crypt diff=git-crypt
+
+# PKI: ルートCAの秘密鍵、プロビジョナのパスワード、中間CAの鍵とそのパスワード、発行したサーバの秘密鍵
+pki/ca/ca.key filter=git-crypt diff=git-crypt
+pki/admin/** filter=git-crypt diff=git-crypt
+pki/bundle/secrets/** filter=git-crypt diff=git-crypt
+pki/issued/**/*.key filter=git-crypt diff=git-crypt
+.acl_stores.jsonl text eol=lf

@@ -1,0 +1,638 @@
+---
+# 使い方
+#   [初回・テスト用データを新規に作る]
+#     ansible-playbook -i generated/inventory.ini ansible-playbook.yaml -e mssql_bootstrap=true
+#       → インストール、初期セットアップ、管理用ログインとテストDBの作成、sa の無効化まで行い、
+#         そのまま通常の確認（起動・sa確認・復旧待ち・テストデータ確認）まで進む
+#   [通常（データが引き継がれている状態）]
+#     ansible-playbook -i generated/inventory.ini ansible-playbook.yaml
+#       → データが無ければ、空のインスタンスを作らずに停止する
+#   [ルートFSの再生成テスト]
+#     (main.tf の prevent_destroy を一時的に false にしてから実行。データ用ボリュームも作り直される点に注意)
+#     tofu apply -replace=proxmox_virtual_environment_container.lxc
+#     ansible-playbook -i generated/inventory.ini ansible-playbook.yaml
+#       → データ用ボリュームが残っていれば、テストデータが表示される
+- name: Secure Start MSSQL Server 2025 inside LXC
+  hosts: target
+  gather_facts: false # コンテナ作成直後はSSHが未起動のため、接続待ちの後に収集する
+  become: true # システム操作・パッケージ導入のためrootに昇格
+
+  vars_files:
+    - 10_terraform.auto.tfvars.json # 直接指定した値(lxc_settings など)
+    - 02_account.secret.auto.tfvars.json #テスト用アカウントの値
+    - generated/vars.yaml   # OpenTofuが生成した値(container_ip)
+
+  vars:
+    # Python インタプリタ検出の警告を抑止
+    ansible_python_interpreter: auto_silent
+
+    # --- テスト用の初期セットアップ（-e mssql_bootstrap=true で有効化） ---
+    mssql_bootstrap: false
+    mssql_pid: "Developer"
+
+    # --- 接続・ポート ---
+    sa_password: "{{ service_settings.account.sa.password }}" # saでのログインは禁止する運用。確認用にのみ使用
+    host_port: "1433"
+    zone: "public"
+    # LXC内でfirewalldを使うか（Proxmox側のFWで制御する場合は false）
+    manage_firewall: false
+
+    # --- 管理用ログイン（sa 無効化後の確認・運用に使用）---
+    mssql_admin_user: "{{ service_settings.account.testaccount.username }}"
+    mssql_admin_password: "{{ service_settings.account.testaccount.password }}"
+
+    # --- テスト用データベース（永続化の確認用）---
+    # 移行時は -e mssql_test_db="" で無効化する（空文字なら関連タスクをスキップ）
+    mssql_test_db: "persist_test"
+
+    # --- データ（引き継ぎ対象） ---
+    mssql_data_root: /var/opt/mssql
+    mssql_master_mdf: "{{ mssql_data_root }}/data/master.mdf"
+    mssql_conf_file: "{{ mssql_data_root }}/mssql.conf"
+
+    # --- パッケージリポジトリ（SQL Server 2025 の対応は Ubuntu 22.04 / 24.04） ---
+    ubuntu_release: "24.04"
+
+    # --- タイムゾーン (SQL Server の GETDATE() / SYSTEMDATETIME() もこれになる ---
+    system_timezone: "Asia/Tokyo"
+
+    # --- タイムアウト ---
+    timeout_seconds: 120
+    recovery_timeout_seconds: 600
+
+    sqlcmd: /opt/mssql-tools18/bin/sqlcmd
+
+    # --- SQL Server のメモリ上限（MB）---
+    # 10_terraform.auto.tfvars.json の mssql_settings.memory_limit_mb で指定する。
+    # 省略時は設定しない（SQL Server の既定＝コンテナ割り当ての約80%）。
+    # コンテナの割り当て（performance_settings.memory_mb）より、余裕を持って小さくすること。
+    # service_settings には書かない（02_account.secret.auto.tfvars.json の service_settings と重なり、
+    # OpenTofu でも Ansible の vars_files でも、後のファイルが全体を置き換えるため）。
+    mssql_memory_limit_mb: "{{ (mssql_settings | default({})).memory_limit_mb | default('') }}"
+
+    # --- ロケール ---
+    # mssql-conf は LANG のロケールが生成されていないと "Error in localization" を出す。
+    # ssh / pct enter で持ち込まれる LANG（ja_JP / en_US）を生成しておく。
+    system_locales:
+      - en_US.UTF-8
+      - ja_JP.UTF-8
+
+    # --- SQL Server ネイティブバックアップ（任意）---
+    # ルートFSは作り直す前提のため、バックアップ用のスクリプトとタイマーもここで再設定する。
+    # バックアップ先はデータ用データセット内（/var/opt/mssql/backup）。
+    # ZFSスナップショット(sanoid)とNASへの複製(syncoid)の対象に、そのまま含まれる。
+    mssql_backup_enabled: false
+    mssql_backup_dir: /var/opt/mssql/backup
+    mssql_backup_oncalendar: "*-*-* 02:30:00" # コンテナ内の時刻（system_timezone）
+
+  tasks:
+    # -----------------------------------------------------------------
+    # -2. 外部変数ファイルの存在チェック
+    # -----------------------------------------------------------------
+    - name: Check external vars files configuration
+      block:
+        - name: Check file existence
+          delegate_to: localhost
+          become: false
+          ansible.builtin.stat:
+            path: "{{ item }}"
+          register: file_check
+          with_items:
+            - 10_terraform.auto.tfvars.json
+            - 02_account.secret.auto.tfvars.json
+            - generated/vars.yaml
+
+        - name: Fail if any external vars file is missing
+          ansible.builtin.fail:
+            msg: "必要な外部ファイルが見つかりません: {{ item.item }}"
+          when: not item.stat.exists
+          with_items: "{{ file_check.results }}"
+
+    # -----------------------------------------------------------------
+    # -1. コンテナ作成直後のSSH接続待ち
+    # -----------------------------------------------------------------
+    - name: Wait for SSH to become available (after container creation)
+      ansible.builtin.wait_for_connection:
+        delay: 5
+        timeout: 180
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    # -----------------------------------------------------------------
+    # 0. パッケージのインストール（setup は通常モードでは実行しない）
+    # -----------------------------------------------------------------
+    - name: Install prerequisites
+      ansible.builtin.apt:
+        name:
+          - curl
+          - gnupg
+          - ca-certificates
+          - tzdata
+          - locales
+        state: present
+        update_cache: true
+
+    # -----------------------------------------------------------------
+    # 0.4 ロケールの生成（mssql-conf の "Error in localization" 対策）
+    # -----------------------------------------------------------------
+    - name: List generated locales
+      ansible.builtin.command: locale -a
+      register: locale_list
+      changed_when: false
+
+    - name: Generate missing locales
+      ansible.builtin.command: "locale-gen {{ item }}"
+      loop: "{{ system_locales }}"
+      when: (item | regex_replace('UTF-8$', 'utf8')) not in locale_list.stdout_lines
+
+    # -----------------------------------------------------------------
+    # 0.5 タイムゾーンの設定
+    #     SQL Server on Linux は TZ → /etc/localtime → /etc/timezone の順に見る。
+    #     初期セットアップ（1.）より前に設定し、「3.」の再起動で SQL Server に反映する。
+    # -----------------------------------------------------------------
+    - name: Set system timezone (/etc/localtime)
+      ansible.builtin.file:
+        src: "/usr/share/zoneinfo/{{ system_timezone }}"
+        dest: /etc/localtime
+        state: link
+        force: true
+
+    - name: Set system timezone (/etc/timezone)
+      ansible.builtin.copy:
+        dest: /etc/timezone
+        content: "{{ system_timezone }}\n"
+        mode: "0644"
+
+    - name: Add Microsoft GPG key
+      ansible.builtin.shell: >
+        curl -fsSL https://packages.microsoft.com/keys/microsoft.asc
+        | gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
+      args:
+        creates: /usr/share/keyrings/microsoft-prod.gpg
+
+    - name: Add SQL Server 2025 repository
+      ansible.builtin.get_url:
+        url: "https://packages.microsoft.com/config/ubuntu/{{ ubuntu_release }}/mssql-server-2025.list"
+        dest: /etc/apt/sources.list.d/mssql-server-2025.list
+        mode: "0644"
+
+    - name: Add Microsoft prod repository (mssql-tools18)
+      ansible.builtin.get_url:
+        url: "https://packages.microsoft.com/config/ubuntu/{{ ubuntu_release }}/prod.list"
+        dest: /etc/apt/sources.list.d/microsoft-prod.list
+        mode: "0644"
+
+    - name: Install mssql-server (no setup is run here)
+      ansible.builtin.apt:
+        name: mssql-server
+        state: present
+        update_cache: true
+
+    - name: Install mssql-tools18
+      ansible.builtin.apt:
+        name:
+          - mssql-tools18
+          - unixodbc-dev
+        state: present
+      environment:
+        ACCEPT_EULA: "Y"
+
+    # -----------------------------------------------------------------
+    # 1. （テスト用）初期セットアップ
+    #    mssql_bootstrap=true で、かつデータが無い場合のみ実行
+    #    管理用ログインとテストDBを作成し、sa を無効化する
+    # -----------------------------------------------------------------
+    - name: Probe master database file before bootstrap
+      ansible.builtin.stat:
+        path: "{{ mssql_master_mdf }}"
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      register: master_probe
+
+    - name: Bootstrap a new SQL Server instance (test only)
+      when: mssql_bootstrap | bool and not master_probe.stat.exists
+      block:
+        - name: Set ownership of data directory to mssql
+          ansible.builtin.file:
+            path: "{{ mssql_data_root }}"
+            owner: mssql
+            group: mssql
+            recurse: true
+
+        - name: Run mssql-conf setup (accept EULA, set sa password)
+          ansible.builtin.command: /opt/mssql/bin/mssql-conf -n setup accept-eula
+          environment:
+            ACCEPT_EULA: "Y"
+            MSSQL_PID: "{{ mssql_pid }}"
+            MSSQL_SA_PASSWORD: "{{ sa_password }}"
+
+        - name: Wait until sa can log in (bootstrap)
+          ansible.builtin.command: "{{ sqlcmd }} -S localhost -U sa -C -l 5 -Q \"SELECT 1\""
+          environment:
+            SQLCMDPASSWORD: "{{ sa_password }}"
+          register: bootstrap_login
+          changed_when: false
+          until: bootstrap_login.rc == 0
+          retries: "{{ (timeout_seconds / 2) | int }}"
+          delay: 2
+
+        - name: Create admin login
+          ansible.builtin.command: >
+            {{ sqlcmd }} -S localhost -U sa -C -b
+            -Q "CREATE LOGIN [{{ mssql_admin_user }}] WITH PASSWORD = N'{{ mssql_admin_password }}', CHECK_POLICY = OFF;
+            ALTER SERVER ROLE sysadmin ADD MEMBER [{{ mssql_admin_user }}];"
+          environment:
+            SQLCMDPASSWORD: "{{ sa_password }}"
+          changed_when: true
+
+        - name: Create test database and table
+          ansible.builtin.command: >
+            {{ sqlcmd }} -S localhost -U sa -C -b
+            -Q "CREATE DATABASE [{{ mssql_test_db }}];"
+          environment:
+            SQLCMDPASSWORD: "{{ sa_password }}"
+          changed_when: true
+          when: (mssql_test_db | default('')) | length > 0
+
+        - name: Insert test row
+          ansible.builtin.command: >
+            {{ sqlcmd }} -S localhost -U sa -C -b -d "{{ mssql_test_db }}"
+            -Q "CREATE TABLE dbo.persist_check (id INT PRIMARY KEY, note NVARCHAR(100));
+            INSERT INTO dbo.persist_check VALUES (1, N'created by bootstrap');"
+          environment:
+            SQLCMDPASSWORD: "{{ sa_password }}"
+          changed_when: true
+          when: (mssql_test_db | default('')) | length > 0
+
+        - name: Disable sa login
+          ansible.builtin.command: >
+            {{ sqlcmd }} -S localhost -U sa -C -b -Q "ALTER LOGIN sa DISABLE;"
+          environment:
+            SQLCMDPASSWORD: "{{ sa_password }}"
+          changed_when: true
+
+    # -----------------------------------------------------------------
+    # 2. 引き継ぎデータの確認（起動前）
+    #    データが無いまま起動すると、sa有効の空インスタンスが初期化されるため
+    # -----------------------------------------------------------------
+    - name: Check carried-over master database file
+      ansible.builtin.stat:
+        path: "{{ mssql_master_mdf }}"
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      register: master_mdf
+
+    - name: Check carried-over mssql.conf
+      ansible.builtin.stat:
+        path: "{{ mssql_conf_file }}"
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      register: mssql_conf
+
+    - name: Stop mssql-server if data is missing (safety)
+      ansible.builtin.systemd:
+        name: mssql-server
+        state: stopped
+      when: not master_mdf.stat.exists or not mssql_conf.stat.exists
+      failed_when: false
+
+    - name: Fail if data was not carried over
+      ansible.builtin.fail:
+        msg:
+          - "引き継ぎデータが見つかりません。"
+          - "master.mdf: {{ mssql_master_mdf }} ({{ '有' if master_mdf.stat.exists else '無' }})"
+          - "mssql.conf: {{ mssql_conf_file }} ({{ '有' if mssql_conf.stat.exists else '無' }})"
+          - "データを {{ mssql_data_root }} に配置してから再実行してください。"
+          - "テスト用に新規作成する場合は -e mssql_bootstrap=true を付けて実行してください。"
+      when: not master_mdf.stat.exists or not mssql_conf.stat.exists
+
+    - name: Fix ownership of carried-over data (mssql:mssql)
+      ansible.builtin.file:
+        path: "{{ mssql_data_root }}"
+        owner: mssql
+        group: mssql
+        recurse: true
+      when: (master_mdf.stat.pw_name | default('')) != 'mssql'
+
+    # コンテナ(podman)由来のデータは、EULA同意を環境変数(ACCEPT_EULA)で渡していたため、
+    # mssql.conf に記録が無いことがある。systemd 配下では記録が必要。
+    - name: Check EULA acceptance recorded in mssql.conf
+      ansible.builtin.command: grep -qiE '^accepteula *= *Y' {{ mssql_conf_file }}
+      register: eula_check
+      changed_when: false
+      failed_when: false
+
+    - name: Record EULA acceptance in mssql.conf
+      ansible.builtin.command: /opt/mssql/bin/mssql-conf set EULA accepteula Y
+      when: eula_check.rc != 0
+
+    # -----------------------------------------------------------------
+    # 2.5 メモリ上限（memory.memorylimitmb）
+    #     mssql.conf はデータ用ボリューム上にあるので、ルートFSを作り直しても残る。
+    #     ここでは tfvars の値とずれていたら合わせる。反映は「3.」の再起動で行われる。
+    # -----------------------------------------------------------------
+    - name: Configure SQL Server memory limit
+      when: (mssql_memory_limit_mb | string | length) > 0
+      block:
+        - name: Check memory limit is below container allocation
+          ansible.builtin.assert:
+            that:
+              - (mssql_memory_limit_mb | int) >= 1024
+              - (mssql_memory_limit_mb | int) <= (performance_settings.memory_mb | int) - 384
+            fail_msg: >-
+              service_settings.mssql.memory_limit_mb={{ mssql_memory_limit_mb }} は、
+              1024 以上、かつコンテナの割り当て {{ performance_settings.memory_mb }}MB より 384MB 以上小さくしてください。
+
+        - name: Read current memory limit from mssql.conf
+          ansible.builtin.command: >-
+            awk -F= '/^\[/{s=($0=="[memory]")} s && $1 ~ /^ *memorylimitmb *$/ {gsub(/ /,"",$2); print $2}'
+            {{ mssql_conf_file }}
+          register: mssql_memlimit_current
+          changed_when: false
+
+        - name: Set memory limit (mssql-conf)
+          ansible.builtin.command: >-
+            /opt/mssql/bin/mssql-conf set memory.memorylimitmb {{ mssql_memory_limit_mb | int }}
+          when: (mssql_memlimit_current.stdout | trim) != (mssql_memory_limit_mb | int | string)
+
+    # -----------------------------------------------------------------
+    # 3. 事前状態チェック & 必要に応じた再起動
+    # -----------------------------------------------------------------
+    - name: Check if mssql-server service is running
+      ansible.builtin.systemd:
+        name: mssql-server
+      register: mssql_service_status
+
+    - name: Restart mssql-server if already running (Clean state)
+      ansible.builtin.systemd:
+        name: mssql-server
+        state: restarted
+      when: mssql_service_status.status.ActiveState == 'active'
+
+    - name: Ensure mssql-server is started
+      ansible.builtin.systemd:
+        name: mssql-server
+        state: started
+        enabled: true
+
+    # -----------------------------------------------------------------
+    # 4. SQL Server の起動・応答待ち (saアカウント検証)
+    #    パスワードはコマンドラインに出さず、環境変数で渡す
+    # -----------------------------------------------------------------
+    - name: Wait for SQL Server to respond and test sa login
+      ansible.builtin.command: >
+        {{ sqlcmd }} -S localhost -U sa -C -l 5 -Q "SELECT 1"
+      environment:
+        SQLCMDPASSWORD: "{{ sa_password }}"
+      register: sa_login_result
+      changed_when: false
+      # 接続拒否やタイムアウト以外の「ログイン成否」が判明するまでリトライ
+      until: >
+        (sa_login_result.rc == 0) or
+        ('Login failed' in sa_login_result.stderr) or
+        ('Login failed' in sa_login_result.stdout)
+      retries: "{{ (timeout_seconds / 2) | int }}"
+      delay: 2
+      failed_when: false # タイムアウト時は次のタスクで評価
+
+    - name: Fail if SQL Server did not respond within timeout
+      ansible.builtin.fail:
+        msg: "Timeout: SQL Server did not respond within {{ timeout_seconds }} seconds."
+      when: sa_login_result.rc != 0 and 'Login failed' not in sa_login_result.stderr and 'Login failed' not in sa_login_result.stdout
+
+    # -----------------------------------------------------------------
+    # 5. セキュリティチェック (sa でログインできたら強制停止し、異常終了)
+    # -----------------------------------------------------------------
+    - name: Security Check - Stop service if sa login is allowed
+      block:
+        - name: Print Security Warning
+          ansible.builtin.debug:
+            msg:
+              - "==========================================================="
+              - "警告: sa アカウントでのログインが可能な状態です！"
+              - "データが引き継がれていない（空のインスタンス）可能性があります。"
+              - "セキュリティ保護のため、サービスを自動停止します。"
+              - "==========================================================="
+
+        - name: Stop mssql-server for safety
+          ansible.builtin.systemd:
+            name: mssql-server
+            state: stopped
+
+        - name: Abort playbook with failure
+          ansible.builtin.fail:
+            msg: "sa でログインできたためサービスを停止しました。データの引き継ぎ状態を確認してください。"
+      when: sa_login_result.rc == 0
+
+    - name: Confirm sa login is not possible
+      ansible.builtin.debug:
+        msg: "sa でログインできないことを確認しました。"
+
+    # -----------------------------------------------------------------
+    # 6. データベースの復旧（Recovery）完了待ち
+    #    journalctl は、行に表示不能文字（復帰コード等）が含まれると本文を
+    #    "[NNB blob data]" と隠すため、-a が無いと検索できない。
+    #    さらに --since の時間窓にも依存するので、DBの状態で判定する。
+    #    （全DBが ONLINE になれば復旧完了）
+    # -----------------------------------------------------------------
+    - name: Wait for all databases to come online (admin login)
+      ansible.builtin.command: >
+        {{ sqlcmd }} -S localhost -U "{{ mssql_admin_user }}" -C -l 5 -h -1 -W -b
+        -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM sys.databases WHERE state_desc <> N'ONLINE'"
+      environment:
+        SQLCMDPASSWORD: "{{ mssql_admin_password }}"
+      register: db_online_check
+      changed_when: false
+      until: db_online_check.rc == 0 and (db_online_check.stdout | trim) == '0'
+      retries: "{{ (recovery_timeout_seconds / 2) | int }}"
+      delay: 2
+      failed_when: db_online_check.rc != 0 or (db_online_check.stdout | trim) != '0'
+      when: mssql_admin_user is defined
+
+    - name: Wait for database recovery to complete (journal fallback, no admin login)
+      # 管理用ログインが無い場合の代替。-a で表示不能文字を含む行も全文表示する
+      ansible.builtin.command: journalctl -a -u mssql-server --since "10 minutes ago"
+      register: mssql_journal
+      changed_when: false
+      until: "'Recovery is complete' in mssql_journal.stdout"
+      retries: "{{ (recovery_timeout_seconds / 2) | int }}"
+      delay: 2
+      failed_when: "'Recovery is complete' not in mssql_journal.stdout"
+      when: mssql_admin_user is not defined
+
+    - name: Confirm recovery completion
+      ansible.builtin.debug:
+        msg: "データベースの復旧が完了しました。"
+
+    # -----------------------------------------------------------------
+    # 7. 管理用ログインで sa が無効であることを積極的に確認
+    # -----------------------------------------------------------------
+    - name: Verify sa is disabled via admin login
+      ansible.builtin.command: >
+        {{ sqlcmd }} -S localhost -U "{{ mssql_admin_user }}" -C -l 5 -h -1 -W -b
+        -Q "SET NOCOUNT ON; SELECT is_disabled FROM sys.server_principals WHERE name = N'sa'"
+      environment:
+        SQLCMDPASSWORD: "{{ mssql_admin_password }}"
+      register: sa_disabled_check
+      changed_when: false
+      failed_when: sa_disabled_check.rc != 0 or (sa_disabled_check.stdout | trim) != '1'
+      when: mssql_admin_user is defined
+
+    - name: Verify SQL Server time zone
+      ansible.builtin.command: >
+        {{ sqlcmd }} -S localhost -U "{{ mssql_admin_user }}" -C -l 5 -h -1 -W -b
+        -Q "SET NOCOUNT ON; SELECT DATEDIFF(minute, SYSUTCDATETIME(), SYSDATETIME())"
+      environment:
+        SQLCMDPASSWORD: "{{ mssql_admin_password }}"
+      register: tz_check
+      changed_when: false
+      failed_when: tz_check.rc != 0 or (tz_check.stdout | trim) != '540'
+      when: mssql_admin_user is defined and system_timezone == 'Asia/Tokyo'
+
+    # -----------------------------------------------------------------
+    # 8. （テスト用）永続化の確認：テストデータを表示
+    # -----------------------------------------------------------------
+    - name: Read test data (persistence check)
+      ansible.builtin.command: >
+        {{ sqlcmd }} -S localhost -U "{{ mssql_admin_user }}" -C -b -h -1 -W -d "{{ mssql_test_db }}"
+        -Q "SET NOCOUNT ON; SELECT note FROM dbo.persist_check"
+      environment:
+        SQLCMDPASSWORD: "{{ mssql_admin_password }}"
+      register: test_data
+      changed_when: false
+      until: test_data.rc == 0
+      retries: 30
+      delay: 2
+      when: (mssql_test_db | default('')) | length > 0 and mssql_admin_user is defined
+
+    - name: Show test data
+      ansible.builtin.debug:
+        msg: "永続化されたテストデータ: {{ test_data.stdout | trim }}"
+      when: test_data is not skipped
+
+    # -----------------------------------------------------------------
+    # 9. ファイアウォール（firewalld）のポート開放（任意）
+    # -----------------------------------------------------------------
+    - name: Install and start firewalld
+      ansible.builtin.apt:
+        name: firewalld
+        state: present
+      when: manage_firewall | bool
+
+    - name: Ensure firewalld is running
+      ansible.builtin.systemd:
+        name: firewalld
+        state: started
+        enabled: true
+      when: manage_firewall | bool
+
+    - name: Configure firewalld port for MSSQL (Runtime only)
+      ansible.posix.firewalld:
+        port: "{{ host_port }}/tcp"
+        zone: "{{ zone }}"
+        state: enabled
+        immediate: true
+        permanent: false # 元のスクリプトの「runtime のみ」に準拠
+      when: manage_firewall | bool
+
+    # -----------------------------------------------------------------
+    # 10. SQL Server ネイティブバックアップの設定（任意）
+    #     全DB（tempdb以外）を、圧縮・チェックサム付きで日次にバックアップし、
+    #     RESTORE VERIFYONLY で読み出しを確認する。
+    # -----------------------------------------------------------------
+    - name: Configure native backup job
+      when: mssql_backup_enabled | bool
+      block:
+        - name: Create backup directory (owned by mssql)
+          ansible.builtin.file:
+            path: "{{ mssql_backup_dir }}"
+            state: directory
+            owner: mssql
+            group: mssql
+            mode: "0750"
+
+        - name: Install backup credentials file (root only)
+          ansible.builtin.copy:
+            dest: /etc/mssql-backup.env
+            content: |
+              SQLCMDPASSWORD={{ mssql_admin_password }}
+            owner: root
+            group: root
+            mode: "0600"
+          no_log: true
+
+        - name: Install backup script
+          ansible.builtin.copy:
+            dest: /usr/local/sbin/mssql-backup.sh
+            owner: root
+            group: root
+            mode: "0750"
+            content: |
+              #!/bin/bash
+              # SQL Server ネイティブバックアップ（tempdb以外の全DB）
+              set -euo pipefail
+              set -a; . /etc/mssql-backup.env; set +a
+
+              BACKUP_DIR="{{ mssql_backup_dir }}"
+
+              /opt/mssql-tools18/bin/sqlcmd -S localhost -U "{{ mssql_admin_user }}" -C -b -l 10 -i /dev/stdin <<SQL
+              SET NOCOUNT ON;
+              DECLARE @name sysname, @file nvarchar(4000), @sql nvarchar(max);
+              DECLARE c CURSOR LOCAL FAST_FORWARD FOR
+                  SELECT name FROM sys.databases
+                  WHERE state_desc = N'ONLINE' AND name <> N'tempdb';
+              OPEN c;
+              FETCH NEXT FROM c INTO @name;
+              WHILE @@FETCH_STATUS = 0
+              BEGIN
+                  SET @file = N'${BACKUP_DIR}/' + @name + N'.bak';
+                  SET @sql = N'BACKUP DATABASE ' + QUOTENAME(@name)
+                           + N' TO DISK = @f WITH COMPRESSION, CHECKSUM, INIT, FORMAT;';
+                  EXEC sys.sp_executesql @sql, N'@f nvarchar(4000)', @f = @file;
+                  RESTORE VERIFYONLY FROM DISK = @file WITH CHECKSUM;
+                  FETCH NEXT FROM c INTO @name;
+              END
+              CLOSE c;
+              DEALLOCATE c;
+              SQL
+
+              echo "$(date -Is) mssql backup finished"
+
+        - name: Install backup service unit
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/mssql-backup.service
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=SQL Server native backup
+              After=mssql-server.service
+
+              [Service]
+              Type=oneshot
+              ExecStart=/usr/local/sbin/mssql-backup.sh
+
+        - name: Install backup timer unit
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/mssql-backup.timer
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Daily SQL Server native backup
+
+              [Timer]
+              OnCalendar={{ mssql_backup_oncalendar }}
+              Persistent=true
+
+              [Install]
+              WantedBy=timers.target
+
+        - name: Enable and start backup timer
+          ansible.builtin.systemd:
+            name: mssql-backup.timer
+            enabled: true
+            state: started
+            daemon_reload: true

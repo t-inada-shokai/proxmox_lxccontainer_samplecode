@@ -1,0 +1,476 @@
+#!/usr/bin/env bash
+# nodeapp: Node.js アプリの LXC(ct-nodesv-*)を、コマンド一つで作成・配置・運用する。
+# リポジトリのルート(main.tf と app/ のある場所)で実行する。
+#
+#   ./nodeapp deploy <環境>              LXC を作り(または更新し)、app/ を配置して起動する
+#   ./nodeapp status <環境>              LXC とアプリの状態、動いているリリース、HTTPS の応答
+#   ./nodeapp logs <環境> [-f]           アプリのログ(journalctl)
+#   ./nodeapp restart <環境>             アプリの再起動
+#   ./nodeapp rollback <環境>            1 つ前のリリースに戻す(次の deploy で app/ の内容に戻る)
+#   ./nodeapp stop <環境> / start <環境> LXC ごと停止・起動
+#   ./nodeapp env-add <新環境> --from <元環境> --vmid <番号> --ip <x.x.x.x/n> [--node <ノード>] [--hostname <名前>] [--endpoint <URL>]
+#                                        環境を追加する(env/<新環境>.* を作る)
+#   ./nodeapp migrate <元環境> <先環境> [--no-data]
+#                                        先の環境に LXC を作って配置し、/var/data を移す(元は停止したまま残す)
+#   ./nodeapp new <アプリ名> --vmid <番号> --ip <x.x.x.x/n> [--repo <リポジトリ名>] [--dir <作成先>]
+#                                        このリポジトリを雛形に、新しいアプリのリポジトリを作る
+#
+# 環境(dev、home-prod、客先名など)は OpenTofu の workspace と env/<環境>.* で分ける。
+#   env/<環境>.tfvars.json           設定(git-crypt なし)
+#   env/<環境>.secret.tfvars.json    API トークン(git-crypt)
+#   env/<環境>.app.secret.env        アプリの環境変数(git-crypt。任意)
+#
+# 安全装置: tofu plan で LXC の削除・作り直し(管理ボリュームも消える)が出たら、apply せずに止まる。
+# 前提: tofu、ansible-playbook、python3、ssh(PVE ノードと LXC に root で鍵認証)、git、git-crypt
+# 方針: オプション無しで実行できるのは、元に戻せる操作だけ。大きな変更は確認を求める。
+
+set -euo pipefail
+umask 022
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
+
+die()  { echo "エラー: $*" >&2; exit 1; }
+info() { echo "== $*"; }
+warn() { echo "警告: $*" >&2; }
+
+usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; }
+
+# ---- JSON(env/<環境>.tfvars.json)から値を取る: jget <ファイル> <a.b.c> [既定値] ----
+jget() {
+  python3 - "$@" <<'PY'
+import json, sys
+f, path = sys.argv[1], sys.argv[2]
+default = sys.argv[3] if len(sys.argv) > 3 else ''
+v = json.load(open(f, encoding='utf-8'))
+for k in path.split('.'):
+    if isinstance(v, dict) and k in v:
+        v = v[k]
+    else:
+        v = None
+        break
+if v is None:
+    print(default)
+elif isinstance(v, bool):
+    print('true' if v else 'false')
+elif isinstance(v, (dict, list)):
+    print(json.dumps(v))
+else:
+    print(v)
+PY
+}
+
+ssh_root() { local host="$1"; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "root@${host}" "$@"; }
+# LXC の中: 作り直すとホスト鍵が変わるので、playbook と同じく known_hosts に記録しない
+ssh_ct() { local host="$1"; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "root@${host}" "$@"; }
+
+confirm() {
+  [[ -t 0 ]] || die "確認の入力ができません。端末から実行してください。"
+  local answer
+  read -r -p "$1 [y/N] " answer
+  [[ "$answer" =~ ^[Yy]$ ]] || { echo "中止しました。"; exit 1; }
+}
+
+# ---- 環境の値を読み込む ----
+load_env() {
+  ENV_NAME="$1"
+  [[ "$ENV_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "環境名 '$ENV_NAME' は使えません(英小文字・数字・ハイフン・アンダースコア)"
+  ENV_FILE="env/${ENV_NAME}.tfvars.json"
+  SECRET_FILE="env/${ENV_NAME}.secret.tfvars.json"
+  [[ -f "$ENV_FILE" ]] || die "$ENV_FILE がありません(./nodeapp env-add で作る)"
+  APP_NAME="$(jget "$ENV_FILE" service_settings.app.name)"
+  [[ -n "$APP_NAME" ]] || die "$ENV_FILE に service_settings.app.name がありません"
+  APP_PORT="$(jget "$ENV_FILE" service_settings.app.port 3000)"
+  VMID="$(jget "$ENV_FILE" lxc_settings.vm_id)"
+  CT_HOSTNAME="$(jget "$ENV_FILE" lxc_settings.hostname)"
+  DOMAIN="$(jget "$ENV_FILE" lxc_settings.net.ip_domain)"
+  CT_IP="$(jget "$ENV_FILE" lxc_settings.net.ip_address)"; CT_IP="${CT_IP%%/*}"
+  PVE_NODE="$(jget "$ENV_FILE" node_settings.node_name)"
+  POOL_ID="$(jget "$ENV_FILE" lxc_settings.pool_id)"
+  FQDN="${CT_HOSTNAME}.${DOMAIN}"
+  PROTECTED="$(jget "$ENV_FILE" service_settings.nodeapp.protected false)"
+  DNS_AUTO="$(jget "$ENV_FILE" service_settings.nodeapp.dns_auto true)"
+  REPL_TARGET="$(jget "$ENV_FILE" service_settings.nodeapp.replication.target)"
+  REPL_SCHEDULE="$(jget "$ENV_FILE" service_settings.nodeapp.replication.schedule '*/15')"
+  CA_ROOT="$(jget "$ENV_FILE" service_settings.tls.ca_root_file)"
+  if [[ -n "$CA_ROOT" && "$CA_ROOT" != /* && "$CA_ROOT" != "~"* ]]; then CA_ROOT="$SCRIPT_DIR/$CA_ROOT"; fi
+  CA_ROOT="${CA_ROOT/#\~/$HOME}"
+  HEALTH_PATH="/"
+  if [[ -f app/nodeapp.json ]]; then HEALTH_PATH="$(jget app/nodeapp.json healthPath /)"; fi
+}
+
+check_app() {
+  [[ -f app/package.json ]] || die "app/package.json がありません。AI が書いたコードを app/ に置いてください"
+  python3 - <<'PY' || die "app/package.json の scripts に start がありません(npm start で起動できること)"
+import json, sys
+p = json.load(open('app/package.json', encoding='utf-8'))
+sys.exit(0 if 'start' in p.get('scripts', {}) else 1)
+PY
+  [[ -f app/package-lock.json ]] || warn "app/package-lock.json がありません(npm install になる。再現性のため lock を含めること)"
+}
+
+tofu_vars() {
+  TOFU_VAR_ARGS=(-var-file="$ENV_FILE")
+  if [[ -f "$SECRET_FILE" ]]; then
+    TOFU_VAR_ARGS+=(-var-file="$SECRET_FILE")
+  elif [[ -z "${TF_VAR_pm_api_token:-}" ]]; then
+    die "$SECRET_FILE がありません(または環境変数 TF_VAR_pm_api_token を設定する)"
+  fi
+  # git-crypt でロックされたままだと、JSON として読めない
+  if [[ -f "$SECRET_FILE" ]] && ! python3 -c "import json,sys; json.load(open(sys.argv[1], encoding='utf-8'))" "$SECRET_FILE" 2>/dev/null; then
+    die "$SECRET_FILE を読めません。git-crypt で unlock されているか確認してください(./to_git_unlock.sh)"
+  fi
+}
+
+tofu_workspace() {
+  [[ -d .terraform ]] || tofu init -input=false
+  tofu workspace select -or-create=true "$ENV_NAME" >/dev/null
+  [[ "$(tofu workspace show)" == "$ENV_NAME" ]] || die "workspace を $ENV_NAME にできませんでした"
+}
+
+# ---- plan を作り、LXC の削除・作り直しが無いことを確かめてから apply する ----
+tofu_plan_apply() {
+  local plan=".nodeapp-plan"
+  trap 'rm -f .nodeapp-plan' RETURN
+  tofu plan -input=false "${TOFU_VAR_ARGS[@]}" -out="$plan"
+  local verdict
+  verdict="$(tofu show -json "$plan" | python3 -c '
+import json, sys
+p = json.load(sys.stdin)
+danger, changes = [], 0
+for rc in p.get("resource_changes", []):
+    acts = rc["change"]["actions"]
+    if acts != ["no-op"] and acts != ["read"]:
+        changes += 1
+    if rc["type"].startswith("proxmox_") and "delete" in acts:
+        danger.append(rc["address"] + " " + "/".join(acts))
+if danger:
+    print("DANGER " + "; ".join(danger))
+elif changes == 0:
+    print("NOCHANGE")
+else:
+    print("APPLY")
+')"
+  case "$verdict" in
+    DANGER*) die "plan に LXC の削除・作り直しが含まれます(${verdict#DANGER }). 管理ボリュームが消えるので apply しません。原因を確認してください" ;;
+    NOCHANGE) info "OpenTofu: 変更なし" ;;
+    APPLY) info "OpenTofu: apply します"; tofu apply -input=false "$plan" ;;
+    *) die "plan の判定に失敗しました: $verdict" ;;
+  esac
+}
+
+ensure_pool() {
+  [[ -n "$POOL_ID" ]] || return 0
+  ssh_root "$PVE_NODE" "pvesh get /pools/${POOL_ID} >/dev/null 2>&1 || pvesh create /pools --poolid ${POOL_ID}" \
+    || die "プール ${POOL_ID} を確認・作成できませんでした(root@${PVE_NODE})"
+}
+
+ensure_dns() {
+  local resolved
+  resolved="$(getent ahostsv4 "$FQDN" | awk 'NR==1 {print $1}' || true)"
+  if [[ "$resolved" == "$CT_IP" ]]; then
+    info "DNS: $FQDN -> $CT_IP(登録済み)"
+    return 0
+  fi
+  if [[ "$DNS_AUTO" != "true" ]]; then
+    die "DNS: $FQDN が $CT_IP に解決できません(現在: ${resolved:-なし})。この環境は自動登録しない設定です。DNS に登録してから再実行してください"
+  fi
+  [[ -x ./entry-dns.sh ]] || die "./entry-dns.sh がありません。$FQDN -> $CT_IP を DNS に登録してから再実行してください"
+  info "DNS: $FQDN -> $CT_IP を登録します(entry-dns.sh -a)"
+  JSON_FILE="$ENV_FILE" ./entry-dns.sh -a
+  for _ in $(seq 1 20); do
+    resolved="$(getent ahostsv4 "$FQDN" | awk 'NR==1 {print $1}' || true)"
+    [[ "$resolved" == "$CT_IP" ]] && return 0
+    sleep 3
+  done
+  die "DNS: 登録後も $FQDN が $CT_IP に解決できません(キャッシュの可能性。しばらく待って再実行)"
+}
+
+ensure_replication() {
+  [[ -n "$REPL_TARGET" ]] || return 0
+  ssh_root "$PVE_NODE" "pvesr read ${VMID}-0 >/dev/null 2>&1 || pvesr create-local-job ${VMID}-0 ${REPL_TARGET} --schedule '${REPL_SCHEDULE}'" \
+    || die "レプリケーション(${VMID}-0 -> ${REPL_TARGET})を作成できませんでした"
+  info "レプリケーション: ${VMID}-0 -> ${REPL_TARGET}(${REPL_SCHEDULE})"
+}
+
+run_playbook() {
+  ansible-playbook -i "generated/${ENV_NAME}/inventory.ini" ansible-playbook.yaml -e "nodeapp_env=${ENV_NAME}"
+}
+
+wait_health() {
+  for _ in $(seq 1 30); do
+    if ssh_ct "$CT_IP" "curl -fsS -o /dev/null http://127.0.0.1:${APP_PORT}${HEALTH_PATH}" 2>/dev/null; then
+      info "アプリが応答しました(${HEALTH_PATH})"
+      return 0
+    fi
+    sleep 3
+  done
+  die "アプリが応答しません。./nodeapp logs ${ENV_NAME} で確認してください"
+}
+
+pct_status() { ssh_root "$PVE_NODE" "pct status ${VMID}" | awk '{print $2}'; }
+
+# =============================================================================
+cmd_deploy() {
+  [[ $# -eq 1 ]] || die "使い方: ./nodeapp deploy <環境>"
+  load_env "$1"; check_app; tofu_vars
+  info "deploy: ${APP_NAME} -> 環境 ${ENV_NAME}(vm ${VMID}, ${CT_IP}, ノード ${PVE_NODE})"
+  tofu_workspace
+  ensure_pool
+  tofu_plan_apply
+  ensure_dns
+  ensure_replication
+  run_playbook
+  info "完了: https://${FQDN}/"
+}
+
+cmd_status() {
+  [[ $# -eq 1 ]] || die "使い方: ./nodeapp status <環境>"
+  load_env "$1"
+  echo "環境: ${ENV_NAME} / アプリ: ${APP_NAME} / vm ${VMID} @ ${PVE_NODE} / ${CT_IP} / https://${FQDN}/"
+  echo "LXC: $(pct_status || echo '不明')"
+  ssh_ct "$CT_IP" "echo \"サービス: \$(systemctl is-active ${APP_NAME})\"; echo \"current:  \$(readlink /opt/${APP_NAME}/current || echo なし)\"; echo \"previous: \$(readlink /opt/${APP_NAME}/previous || echo なし)\"; echo \"node:     \$(node --version)\"" \
+    || warn "LXC に SSH できません"
+  local args=(-s -o /dev/null -w '%{http_code}' --max-time 10)
+  if [[ -f "$CA_ROOT" ]]; then args+=(--cacert "$CA_ROOT"); fi
+  echo "HTTPS:    $(curl "${args[@]}" "https://${FQDN}${HEALTH_PATH}" || echo 失敗)"
+}
+
+cmd_logs() {
+  [[ $# -ge 1 ]] || die "使い方: ./nodeapp logs <環境> [-f]"
+  load_env "$1"; shift
+  local follow=""
+  if [[ "${1:-}" == "-f" ]]; then follow="-f"; fi
+  ssh -t -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "root@${CT_IP}" "journalctl -u ${APP_NAME} -n 200 --no-pager ${follow}"
+}
+
+cmd_restart() {
+  [[ $# -eq 1 ]] || die "使い方: ./nodeapp restart <環境>"
+  load_env "$1"
+  ssh_ct "$CT_IP" "systemctl restart ${APP_NAME}"
+  wait_health
+}
+
+cmd_rollback() {
+  [[ $# -eq 1 ]] || die "使い方: ./nodeapp rollback <環境>"
+  load_env "$1"
+  ssh_ct "$CT_IP" "set -e
+    d=/opt/${APP_NAME}
+    [ -L \$d/previous ] || { echo '前のリリースがありません' >&2; exit 1; }
+    p=\$(readlink \$d/previous); c=\$(readlink \$d/current)
+    ln -sfn \"\$p\" \$d/current
+    ln -sfn \"\$c\" \$d/previous
+    systemctl restart ${APP_NAME}
+    echo \"current: \$p(前: \$c)\""
+  wait_health
+  warn "app/ の内容はそのままです。次の ./nodeapp deploy ${ENV_NAME} で app/ の版に戻ります"
+}
+
+cmd_stop() {
+  [[ $# -eq 1 ]] || die "使い方: ./nodeapp stop <環境>"
+  load_env "$1"
+  if [[ "$(pct_status)" == "running" ]]; then
+    info "LXC ${VMID} を停止します"
+    ssh_root "$PVE_NODE" "pct shutdown ${VMID} --timeout 60 || pct stop ${VMID}"
+  else
+    info "LXC ${VMID} は停止しています"
+  fi
+}
+
+cmd_start() {
+  [[ $# -eq 1 ]] || die "使い方: ./nodeapp start <環境>"
+  load_env "$1"
+  if [[ "$(pct_status)" != "running" ]]; then
+    info "LXC ${VMID} を起動します"
+    ssh_root "$PVE_NODE" "pct start ${VMID}"
+  fi
+  wait_health
+}
+
+cmd_env_add() {
+  [[ $# -ge 1 ]] || die "使い方: ./nodeapp env-add <新環境> --from <元環境> --vmid <番号> --ip <x.x.x.x/n> [--node <ノード>] [--hostname <名前>] [--endpoint <URL>]"
+  local new="$1"; shift
+  local from="" vmid="" ip="" node="" host="" endpoint=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --from) from="$2"; shift 2 ;;
+      --vmid) vmid="$2"; shift 2 ;;
+      --ip) ip="$2"; shift 2 ;;
+      --node) node="$2"; shift 2 ;;
+      --hostname) host="$2"; shift 2 ;;
+      --endpoint) endpoint="$2"; shift 2 ;;
+      *) die "不明な引数です: $1" ;;
+    esac
+  done
+  [[ "$new" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "環境名 '$new' は使えません"
+  [[ -n "$from" && -n "$vmid" && -n "$ip" ]] || die "--from、--vmid、--ip は必須です"
+  [[ "$vmid" =~ ^[0-9]+$ ]] || die "--vmid は数字"
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || die "--ip は x.x.x.x/n の形式"
+  [[ -f "env/${from}.tfvars.json" ]] || die "env/${from}.tfvars.json がありません"
+  [[ ! -e "env/${new}.tfvars.json" ]] || die "env/${new}.tfvars.json は既にあります"
+  python3 - "env/${from}.tfvars.json" "env/${new}.tfvars.json" "$vmid" "$ip" "$node" "$host" "$endpoint" <<'PY'
+import json, sys
+src, dst, vmid, ip, node, host, endpoint = sys.argv[1:8]
+d = json.load(open(src, encoding='utf-8'))
+d['lxc_settings']['vm_id'] = int(vmid)
+d['lxc_settings']['net']['ip_address'] = ip
+if host:
+    d['lxc_settings']['hostname'] = host
+if node:
+    d['node_settings']['node_name'] = node
+if endpoint:
+    d['pm_settings']['endpoint'] = endpoint
+app = d.setdefault('service_settings', {}).setdefault('app', {})
+app.pop('legacy_paths', None)
+json.dump(d, open(dst, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+open(dst, 'a', encoding='utf-8').write('\n')
+PY
+  if [[ -f "env/${from}.secret.tfvars.json" && -z "$endpoint" ]]; then
+    cp -p "env/${from}.secret.tfvars.json" "env/${new}.secret.tfvars.json"
+    info "API トークンは ${from} と同じものを使います(別クラスタなら env/${new}.secret.tfvars.json を書き換える)"
+  else
+    printf '{\n  "pm_api_token": "<ユーザー>@<realm>!<トークン名>=<値>"\n}\n' > "env/${new}.secret.tfvars.json"
+    warn "env/${new}.secret.tfvars.json に、この環境の API トークンを書いてください"
+  fi
+  info "env/${new}.tfvars.json を作りました。ホスト名・ドメイン・DNS・証明書・リソースを確認してください"
+  echo "   本番用に変えることが多い項目: lxc_settings.hostname、net.ip_domain、net.ip_dns、service_settings.tls、"
+  echo "   service_settings.nodeapp.protected(本番は true)、performance_settings"
+  echo "   アプリの秘密の環境変数は env/${new}.app.secret.env(KEY=VALUE。git-crypt の対象)"
+}
+
+cmd_migrate() {
+  [[ $# -ge 2 ]] || die "使い方: ./nodeapp migrate <元環境> <先環境> [--no-data]"
+  local from="$1" to="$2" with_data=1
+  if [[ "${3:-}" == "--no-data" ]]; then with_data=0; fi
+  load_env "$from"
+  local f_vmid="$VMID" f_host="$CT_HOSTNAME" f_node="$PVE_NODE" f_protected="$PROTECTED"
+  local f_out; f_out="$(jget "$ENV_FILE" backup_settings.backup_outdir /opt/lxc_mount_backup)"
+  load_env "$to"
+  local t_vmid="$VMID" t_host="$CT_HOSTNAME" t_node="$PVE_NODE"
+  local t_out; t_out="$(jget "$ENV_FILE" backup_settings.backup_outdir /opt/lxc_mount_backup)"
+  [[ "$f_out" == /* ]] || f_out="/root/${f_out}"
+  [[ "$t_out" == /* ]] || t_out="/root/${t_out}"
+  echo "移行: ${from}(vm ${f_vmid} @ ${f_node})-> ${to}(vm ${t_vmid} @ ${t_node})"
+  echo "  1. ${from} の LXC を停止する(移行後も停止したまま残す)"
+  [[ $with_data -eq 0 ]] || echo "  2. ${from} の /var/data を退避する(backup_data.sh)"
+  echo "  3. ${to} に LXC を作って配置する(deploy)"
+  [[ $with_data -eq 0 ]] || echo "  4. ${to} の /var/data を、退避したデータで【置き換える】(restore_data.sh)"
+  if [[ "$f_protected" == "true" ]]; then
+    warn "${from} は本番扱い(service_settings.nodeapp.protected=true)です。停止すると利用者が使えなくなります"
+  fi
+  confirm "実行しますか?"
+
+  cmd_stop "$from"
+  if [[ $with_data -eq 1 ]]; then ./backup_data.sh "$from"; fi
+  cmd_deploy "$to"
+  if [[ $with_data -eq 1 ]]; then
+    local src_dir="${f_out}/${f_vmid}_${f_host}" dst_dir="${t_out}/${t_vmid}_${t_host}"
+    info "退避データを ${t_node}:${dst_dir} へ用意します"
+    if [[ "$f_node" == "$t_node" ]]; then
+      ssh_root "$t_node" "mkdir -p '${dst_dir}' && cp -a '${src_dir}/.' '${dst_dir}/'"
+    else
+      ssh_root "$t_node" "mkdir -p '${dst_dir}'"
+      scp -3 -o BatchMode=yes "root@${f_node}:${src_dir}/*" "root@${t_node}:${dst_dir}/"
+    fi
+    cmd_stop "$to"
+    ./restore_data.sh "$to"
+    cmd_start "$to"
+  fi
+  load_env "$to"
+  info "移行が終わりました: https://${FQDN}/(${from} は停止したままです)"
+}
+
+cmd_new() {
+  [[ $# -ge 1 ]] || die "使い方: ./nodeapp new <アプリ名> --vmid <番号> --ip <x.x.x.x/n> [--repo <リポジトリ名>] [--dir <作成先>]"
+  local app="$1"; shift
+  local vmid="" ip="" repo="" dir=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --vmid) vmid="$2"; shift 2 ;;
+      --ip) ip="$2"; shift 2 ;;
+      --repo) repo="$2"; shift 2 ;;
+      --dir) dir="$2"; shift 2 ;;
+      *) die "不明な引数です: $1" ;;
+    esac
+  done
+  [[ "$app" =~ ^[a-z][a-z0-9-]{0,30}[a-z0-9]$ ]] || die "アプリ名は英小文字・数字・ハイフン(DNS 名とユーザー名に使う)"
+  [[ "$vmid" =~ ^[0-9]+$ ]] || die "--vmid は数字"
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || die "--ip は x.x.x.x/n の形式"
+  [[ -f env/dev.tfvars.json ]] || die "雛形にする env/dev.tfvars.json がありません"
+  local host="ct-nodesv-${app}"
+  dir="${dir:-$(dirname "$SCRIPT_DIR")/${host}}"
+  if [[ -z "$repo" ]]; then
+    local cur; cur="$(jget 10_repository.json repository_settings.repo_name)"
+    repo="${cur%_*}_${app}"
+  fi
+  [[ ! -e "$dir" ]] || die "$dir は既にあります"
+
+  info "新しいリポジトリ: $dir(リポジトリ名 $repo、vm ${vmid}、${ip})"
+  mkdir -p "$dir/env" "$dir/templates" "$dir/documents"
+  local f
+  for f in main.tf variable.tf ansible-playbook.yaml nodeapp backup_data.sh restore_data.sh \
+           entry-dns.sh save_gitcrypt_key.sh to_git_unlock.sh to_git_lock.sh check_gpg_recipients.sh \
+           push_passstores.sh rename_dir.sh .gitattributes .gitignore .restoreattr.json .terraform.lock.hcl; do
+    if [[ -e "$f" ]]; then cp -p "$f" "$dir/$f"; fi
+  done
+  cp -p templates/*.j2 "$dir/templates/"
+  for f in documents/nodeapp_運用手順.md documents/AIに渡す規約.md; do
+    if [[ -f "$f" ]]; then cp -p "$f" "$dir/documents/"; fi
+  done
+  python3 - env/dev.tfvars.json "$dir/env/dev.tfvars.json" "$app" "$host" "$vmid" "$ip" 10_repository.json "$dir/10_repository.json" "$repo" <<'PY'
+import json, sys
+src, dst, app, host, vmid, ip, rsrc, rdst, repo = sys.argv[1:10]
+d = json.load(open(src, encoding='utf-8'))
+d['lxc_settings'].update({'vm_id': int(vmid), 'hostname': host, 'description': f'nodejs server for {app}'})
+d['lxc_settings']['net']['ip_address'] = ip
+d['performance_settings'] = {'memory_mb': 1024}
+ss = d.setdefault('service_settings', {})
+ss['app'] = {'name': app}
+json.dump(d, open(dst, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+open(dst, 'a', encoding='utf-8').write('\n')
+r = json.load(open(rsrc, encoding='utf-8'))
+r['repository_settings']['repo_name'] = repo
+r['repository_settings']['description'] = f'nodesv for {app}'
+json.dump(r, open(rdst, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+open(rdst, 'a', encoding='utf-8').write('\n')
+PY
+  if [[ -f env/dev.secret.tfvars.json ]]; then cp -p env/dev.secret.tfvars.json "$dir/env/dev.secret.tfvars.json"; fi
+  cat > "$dir/README.md" <<MD
+# ${host}
+
+Node.js アプリ「${app}」を動かす LXC(コンテナ 1 つ = アプリ 1 つ = このリポジトリ 1 つ)。
+
+- アプリのソース: \`app/\`(AI が書いたコードをここに置く。規約は \`documents/AIに渡す規約.md\`)
+- 配置: \`./nodeapp deploy dev\`(使い方は \`./nodeapp\` を引数なしで実行、または \`documents/nodeapp_運用手順.md\`)
+MD
+  ( cd "$dir" && git init -q -b main && git-crypt init >/dev/null )
+  info "作成しました。次の手順:"
+  cat <<TXT
+  cd ${dir}
+  ./save_gitcrypt_key.sh                 # git-crypt の鍵を pass に保存(Runbooks 03 章)
+  mkdir app && (AI が書いたコードを app/ に置く)
+  git add -A && git-crypt status -e      # WARNING が無いこと
+  git commit -m "${app}: 初版"
+  (Gitea にリポジトリ ${repo} を作って remote を追加し、push)
+  ./nodeapp deploy dev
+TXT
+}
+
+# =============================================================================
+[[ $# -ge 1 ]] || { usage; exit 0; }
+[[ -f main.tf ]] || die "main.tf がありません。リポジトリのルートで実行してください"
+cmd="$1"; shift
+case "$cmd" in
+  deploy)   cmd_deploy "$@" ;;
+  status)   cmd_status "$@" ;;
+  logs)     cmd_logs "$@" ;;
+  restart)  cmd_restart "$@" ;;
+  rollback) cmd_rollback "$@" ;;
+  stop)     cmd_stop "$@" ;;
+  start)    cmd_start "$@" ;;
+  env-add)  cmd_env_add "$@" ;;
+  migrate)  cmd_migrate "$@" ;;
+  new)      cmd_new "$@" ;;
+  -h|--help|help) usage ;;
+  *) die "不明なコマンドです: $cmd(./nodeapp で使い方を表示)" ;;
+esac

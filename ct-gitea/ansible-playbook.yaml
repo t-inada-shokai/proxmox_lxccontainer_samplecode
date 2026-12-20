@@ -1,0 +1,406 @@
+---
+# GiteaとPostgreSQLを、LXC内のDockerで起動し、Caddy(リバースプロキシ)でHTTPS化する
+#
+#   クライアント --https:443--> Caddy --http:3000--> Gitea(同じcompose内)
+#                                 `--ACME(http-01)--> ct-ca (私設CA)
+#   クライアント --ssh:2222--> Gitea(SSHはTLSではないので、今までどおり)
+#
+# 実行: ansible-playbook -i generated/inventory.ini ansible-playbook.yaml
+#       (generated/ は tofu apply で作られる)
+#
+# 前提:
+#   - ct-dns に、このLXCのホスト名(<hostname>.<ip_domain>)のAレコードがあること
+#       (このディレクトリで ./entry-dns.sh を実行して登録する)
+#   - ct-ca が、ACMEの http-01 を許可していること
+#   - ルートCAの証明書が、controller上の service_settings.root_ca_file にあること
+#       (ルートCAの秘密鍵は置かないこと。このplaybookは、秘密鍵を含むファイルを拒否する)
+
+- name: Secure Start Gitea and PostgreSQL inside LXC, with Caddy for HTTPS
+  hosts: target
+  gather_facts: false
+  become: true
+
+  vars_files:
+    - 10_terraform.auto.tfvars.json # 直接指定した値(lxc_settings, service_settings など)
+    - generated/vars.yaml   # OpenTofuが生成した値(container_ip)
+
+  vars:
+    ansible_python_interpreter: auto_silent
+
+    # --- ディレクトリ定義 ---
+    # データボリュームのマウント先
+    data_root: /var/data
+    gitea_data_dir: "{{ data_root }}/gitea_data"
+    postgres_data_dir: "{{ data_root }}/postgres"
+    caddy_dir: "{{ data_root }}/caddy"
+    compose_dir: /opt/gitea-service
+
+    # --- ポート設定 ---
+    web_port: "8092"
+    # Giteaの8092番を公開するアドレス。127.0.0.1 なら、LXCの外からは届かない(HTTPSはCaddy経由だけ)。
+    # 切り分けのために、外へ出したいときだけ 0.0.0.0 にする
+    web_bind: "127.0.0.1"
+    ssh_port: "2222"
+    manage_firewall: false
+
+    # --- HTTPS(Caddy) ---
+    # 10_terraform.auto.tfvars.json の service_settings で指定する
+    #   "service_settings": {
+    #     "caddy_version": "2.10",
+    #     "acme_directory": "https://ct-ca.example.home.arpa/acme/acme/directory",
+    #     "root_ca_file": "../ct-ca/pki/bundle/certs/root_ca.crt"   # playbookのあるディレクトリからの相対、または絶対パス
+    #   }
+    gitea_fqdn: "{{ lxc_settings.hostname }}.{{ lxc_settings.net.ip_domain }}"
+    caddy_version: "{{ service_settings.get('caddy_version', '2.10') }}"
+    acme_directory: "{{ service_settings.acme_directory }}"
+    acme_host: "{{ acme_directory | urlsplit('hostname') }}"
+    root_ca_src: >-
+      {{ service_settings.root_ca_file
+         if service_settings.root_ca_file.startswith('/')
+         else playbook_dir ~ '/' ~ service_settings.root_ca_file }}
+    # Caddyが転送する先(composeのGiteaのコンテナ名と、コンテナ内のHTTPポート)
+    gitea_upstream: "lxc-gitea:3000"
+
+    # --- テスト用の初期セットアップ（-e gitea_bootstrap=true で空のデータを生成） ---
+    gitea_bootstrap: false
+
+    # --- タイムアウト ---
+    timeout_seconds: 60
+
+  tasks:
+    # -----------------------------------------------------------------
+    # 0. 事前確認
+    # -----------------------------------------------------------------
+    - name: Check the root CA certificate on the controller
+      ansible.builtin.stat:
+        path: "{{ root_ca_src }}"
+      delegate_to: localhost
+      become: false
+      register: root_ca_stat
+
+    - name: Fail if the root CA certificate is missing or contains a private key
+      ansible.builtin.assert:
+        that:
+          - root_ca_stat.stat.exists
+          - "'BEGIN CERTIFICATE' in root_ca_text"
+          - "'PRIVATE KEY' not in root_ca_text"
+        fail_msg: >-
+          ルートCAの証明書 {{ root_ca_src }} が見つからないか、証明書ではありません。
+          秘密鍵を含むファイルは、LXCに置かないでください。
+      vars:
+        root_ca_text: "{{ lookup('ansible.builtin.file', root_ca_src, errors='ignore') | default('', true) }}"
+
+    # -----------------------------------------------------------------
+    # 1. SSH接続待ち & パッケージ導入
+    # -----------------------------------------------------------------
+    - name: Wait for SSH to become available
+      ansible.builtin.wait_for_connection:
+        delay: 5
+        timeout: 180
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    - name: Check that this LXC can resolve its own name and the CA name
+      ansible.builtin.command: getent hosts {{ item }}
+      loop:
+        - "{{ gitea_fqdn }}"
+        - "{{ acme_host }}"
+      register: dns_check
+      changed_when: false
+      failed_when: false
+
+    - name: Fail if a name cannot be resolved
+      ansible.builtin.assert:
+        that: dns_check.results | rejectattr('rc', 'equalto', 0) | list | length == 0
+        fail_msg: >-
+          名前を解決できません({{ dns_check.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | join(', ') }})。
+          ct-dns に登録されているか(このディレクトリで ./entry-dns.sh -c {{ gitea_fqdn }})と、
+          tfvars の ip_dns に ct-dns(10.0.2.6)が入っているかを確認してください。
+
+    - name: Install Docker prerequisites
+      ansible.builtin.apt:
+        name:
+          - curl
+          - gnupg
+          - ca-certificates
+        state: present
+        update_cache: true
+
+    - name: Create keyrings directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download Docker GPG key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Add Docker repository
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc]
+          https://download.docker.com/linux/ubuntu
+          {{ ansible_facts['distribution_release'] }} stable
+        filename: docker
+        state: present
+
+    - name: Install Docker Engine and Compose plugin
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+
+    - name: Ensure Docker is enabled and running
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    # -----------------------------------------------------------------
+    # 2. （テスト用）初期データ作成（bootstrap用）
+    # -----------------------------------------------------------------
+    - name: Probe existing directories
+      ansible.builtin.stat:
+        path: "{{ gitea_data_dir }}"
+      register: gitea_dir_probe
+
+    - name: Bootstrap empty directories if requested
+      when: gitea_bootstrap | bool and not gitea_dir_probe.stat.exists
+      block:
+        - name: Create empty data directories for bootstrap
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            mode: "0755"
+          loop:
+            - "{{ gitea_data_dir }}"
+            - "{{ postgres_data_dir }}"
+
+    # -----------------------------------------------------------------
+    # 3. 引き継ぎデータの整合性・安全チェック
+    # -----------------------------------------------------------------
+    - name: Check carried-over Gitea data directory
+      ansible.builtin.stat:
+        path: "{{ gitea_data_dir }}"
+      register: gitea_data_stat
+
+    - name: Check carried-over Postgres data directory
+      ansible.builtin.stat:
+        path: "{{ postgres_data_dir }}"
+      register: postgres_data_stat
+
+    - name: Fail if data was not carried over
+      ansible.builtin.fail:
+        msg:
+          - "引き継ぎデータが {{ data_root }} に見つかりません。"
+          - "データを配置してから再実行するか、テスト時は -e gitea_bootstrap=true を付与してください。"
+      when: not gitea_data_stat.stat.exists or not postgres_data_stat.stat.exists
+
+    # rootless podman由来のデータを考慮し、LXC(root)実行のDockerが読めるようパーミッションを適正化
+    - name: Fix ownership for Gitea data
+      ansible.builtin.file:
+        path: "{{ gitea_data_dir }}"
+        owner: 1000
+        group: 1000
+        recurse: true
+
+    - name: Fix ownership for PostgreSQL data (postgres uid/gid in the image is 999)
+      ansible.builtin.file:
+        path: "{{ postgres_data_dir }}"
+        owner: 999
+        group: 999
+        recurse: true
+
+    # -----------------------------------------------------------------
+    # 4. Caddyの設定ファイル(HTTPS)
+    #    etc/ はディレクトリごとコンテナに渡す(ファイル単位のマウントだと、
+    #    Ansibleがファイルを置き換えたときに、コンテナ側が古いファイルのままになるため)
+    # -----------------------------------------------------------------
+    - name: Create Caddy directories
+      ansible.builtin.file:
+        path: "{{ caddy_dir }}/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - etc
+        - data    # ACMEのアカウントと証明書(永続化が必要)
+        - config
+
+    - name: Deploy the root CA certificate for Caddy
+      ansible.builtin.copy:
+        src: "{{ root_ca_src }}"
+        dest: "{{ caddy_dir }}/etc/root_ca.crt"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload caddy
+
+    # .local や .home.arpa の名前は、Caddyが「公開用の証明書を取れない名前」として扱い、
+    # tlsにissuerを書かないと、内蔵のCA(自己署名)を使ってしまう。ct-caのACMEを明示する
+    - name: Deploy Caddyfile
+      ansible.builtin.copy:
+        dest: "{{ caddy_dir }}/etc/Caddyfile"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          {{ gitea_fqdn }} {
+              tls {
+                  issuer acme {
+                      dir {{ acme_directory }}
+                      trusted_roots /etc/caddy/root_ca.crt
+                  }
+              }
+              encode zstd gzip
+              reverse_proxy {{ gitea_upstream }}
+          }
+      notify: Reload caddy
+
+    # -----------------------------------------------------------------
+    # 5. Composeファイルの配置と起動
+    # -----------------------------------------------------------------
+    - name: Create compose workspace directory
+      ansible.builtin.file:
+        path: "{{ compose_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Deploy docker-compose.yaml for Gitea and Caddy
+      ansible.builtin.copy:
+        dest: "{{ compose_dir }}/docker-compose.yaml"
+        mode: "0644"
+        content: |
+          services:
+            server:
+              image: docker.io/gitea/gitea:28.0
+              container_name: lxc-gitea
+              environment:
+                - USER_UID=1000
+                - USER_GID=1000
+                - GITEA__database__DB_TYPE=postgres
+                - GITEA__database__HOST=db:5432
+                - GITEA__database__NAME=gitea
+                - GITEA__database__USER=gitea
+                - GITEA__database__PASSWD=gitea
+                - GITEA__server__DOMAIN={{ gitea_fqdn }}
+                - GITEA__server__ROOT_URL=https://{{ gitea_fqdn }}/
+                - GITEA__server__SSH_DOMAIN={{ gitea_fqdn }}
+                - GITEA__server__SSH_PORT={{ ssh_port }}
+              volumes:
+                - {{ gitea_data_dir }}:/data
+                - /etc/timezone:/etc/timezone:ro
+                - /etc/localtime:/etc/localtime:ro
+              ports:
+                - "{{ web_bind }}:{{ web_port }}:3000"
+                - "{{ ssh_port }}:22"
+              restart: unless-stopped
+              depends_on:
+                - db
+
+            db:
+              image: docker.io/library/postgres:18
+              restart: always
+              container_name: lxc-gitea-postgres
+              environment:
+                - POSTGRES_USER=gitea
+                - POSTGRES_PASSWORD=gitea
+                - POSTGRES_DB=gitea
+              volumes:
+                - {{ postgres_data_dir }}:/var/lib/postgresql
+
+            caddy:
+              image: docker.io/library/caddy:{{ caddy_version }}
+              container_name: caddy
+              restart: unless-stopped
+              ports:
+                - "80:80"
+                - "443:443"
+              volumes:
+                - {{ caddy_dir }}/etc:/etc/caddy:ro
+                - {{ caddy_dir }}/data:/data
+                - {{ caddy_dir }}/config:/config
+              depends_on:
+                - server
+
+    - name: Start Gitea and Caddy via Docker Compose
+      community.docker.docker_compose_v2:
+        project_src: "{{ compose_dir }}"
+        state: present
+
+    # Caddyfileやルート証明書だけが変わったときは、コンテナを作り直さず、設定を読み込み直す
+    - name: Apply Caddy configuration changes now
+      ansible.builtin.meta: flush_handlers
+
+    # -----------------------------------------------------------------
+    # 6. ヘルスチェック
+    # -----------------------------------------------------------------
+    - name: Wait for Gitea Web UI to become responsive (direct, on localhost)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ web_port }}/"
+        status_code: [200, 302]
+      register: gitea_web_check
+      until: gitea_web_check.status in [200, 302]
+      retries: "{{ (timeout_seconds / 2) | int }}"
+      delay: 2
+
+    # 証明書の取得(ACME)に数秒かかるので、繰り返して待つ。ルートCAで検証する
+    - name: Wait for HTTPS through Caddy (verified with the root CA certificate)
+      ansible.builtin.uri:
+        url: "https://{{ gitea_fqdn }}/api/healthz"
+        ca_path: "{{ caddy_dir }}/etc/root_ca.crt"
+        status_code: [200]
+      register: gitea_https_check
+      until: gitea_https_check.status == 200
+      retries: "{{ (timeout_seconds / 2) | int }}"
+      delay: 2
+
+    - name: Confirm successful startup
+      ansible.builtin.debug:
+        msg: "Giteaの起動と、https://{{ gitea_fqdn }}/ の応答(私設CAの証明書で検証)を確認しました。"
+
+    # -----------------------------------------------------------------
+    # 7. ファイアウォール設定（任意項目）
+    # -----------------------------------------------------------------
+    - name: Configure firewalld if enabled
+      when: manage_firewall | bool
+      block:
+        - name: Install and start firewalld
+          ansible.builtin.apt:
+            name: firewalld
+            state: present
+        - name: Configure ports
+          ansible.posix.firewalld:
+            port: "{{ item }}"
+            zone: "public"
+            state: enabled
+            immediate: true
+            permanent: false
+          loop:
+            - "80/tcp"
+            - "443/tcp"
+            - "{{ ssh_port }}/tcp"
+
+  handlers:
+    - name: Restart docker
+      ansible.builtin.service:
+        name: docker
+        state: restarted
+
+    - name: Reload caddy
+      ansible.builtin.command: docker exec caddy caddy reload --config /etc/caddy/Caddyfile
+      register: caddy_reload
+      until: caddy_reload.rc == 0
+      retries: 5
+      delay: 2
+      changed_when: true

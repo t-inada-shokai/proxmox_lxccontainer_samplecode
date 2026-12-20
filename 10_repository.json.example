@@ -1,0 +1,9 @@
+{
+  "repository_settings": {
+    "repo_name": "<リポジトリ名>",
+    "description": "<説明>"
+  },
+  "crypt_settings": {
+    "gpg_id": "<git-crypt に登録する GPG 鍵の ID>"
+  }
+}

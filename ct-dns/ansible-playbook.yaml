@@ -1,0 +1,298 @@
+---
+# DNS用LXCに、PowerDNS(権威サーバ + Recursor)を構築する
+#
+#   クライアント ---> Recursor (container_ip:53)
+#                       |-- <lan_domain> ---> 権威サーバ (127.0.0.1:5300)
+#                       `-- それ以外      ---> upstream_dns
+#   certbot / Proxmox (RFC2136) ---> 権威サーバ (container_ip:5300)
+#                                    LAN内、かつTSIG署名付きの更新だけを許可する
+#
+# 実行: ansible-playbook -i generated/inventory.ini ansible-playbook.yaml
+#       (generated/ は tofu apply で作られる)
+#
+# 前提: TSIG鍵(base64)が、controller側のpassに入っていること。最初に1回だけ実行する:
+#         openssl rand -base64 32 | pass insert -m -f <service_settings.tsig.pass_entry>
+#       鍵を変えて再実行すると、このplaybookが権威サーバ側の鍵を差し替える。
+#       クライアント側(Proxmoxの /etc/acme-tsig/pdns-tsig.key など)の更新も必要。
+
+- name: Deploy PowerDNS (Authoritative + Recursor) on the DNS LXC
+  hosts: target
+  gather_facts: false
+
+  vars_files:
+    - 10_terraform.auto.tfvars.json # 直接指定した値(lxc_settings, service_settings)
+    - generated/vars.yaml           # OpenTofuが生成した値(container_ip)
+
+  vars:
+    pdns_config_dir: /etc/powerdns
+    pdns_db: /var/spool/powerdns/pdns.sqlite3
+
+    # ---- 10_terraform.auto.tfvars.json の service_settings から取る値 ----
+    # ゾーン名は、LXCのドメイン(lxc_settings.net.ip_domain)と同じにする
+    lan_domains: "{{ service_settings.get('lan_domains', [lxc_settings.net.ip_domain]) }}"
+    lan_domain: "{{ lan_domains[0] }}"
+    lan_cidr: "{{ service_settings.lan_cidr }}"
+    auth_port: "{{ service_settings.get('auth_port', 5300) }}"
+    upstream_dns: "{{ service_settings.get('upstream_dns', '8.8.8.8') }}"
+    dns_records: "{{ service_settings.dns_records }}"
+    tsig_name: "{{ service_settings.tsig.name }}"
+    tsig_algorithm: "{{ service_settings.tsig.get('algorithm', 'hmac-sha256') }}"
+    tsig_pass_entry: "{{ service_settings.tsig.pass_entry }}"
+
+  tasks:
+    # -----------------------------------------------------------------
+    # 0. 事前確認
+    # -----------------------------------------------------------------
+    - name: Read the TSIG secret from pass on the controller
+      ansible.builtin.command: pass show {{ tsig_pass_entry }}
+      delegate_to: localhost
+      become: false
+      register: tsig_pass
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Check the TSIG secret
+      ansible.builtin.assert:
+        that:
+          - tsig_pass.rc == 0
+          - (tsig_pass.stdout | trim) is match('^[A-Za-z0-9+/]+={0,2}$')
+        fail_msg: >-
+          passのエントリ {{ tsig_pass_entry }} が読めないか、base64ではありません。
+          gpg-agentのパスフレーズの保持期限が切れている場合は、先に次のコマンドを実行し、
+          期限内(既定10分)にplaybookを実行してください:
+          pass show {{ tsig_pass_entry }} >/dev/null
+          エントリが無い場合は、次のコマンドで作ってください:
+          openssl rand -base64 32 | pass insert -m -f {{ tsig_pass_entry }}
+          (passのエラー出力: {{ tsig_pass.stderr | default('') | trim }})
+
+    - name: Keep the TSIG secret for later tasks
+      ansible.builtin.set_fact:
+        tsig_secret: "{{ tsig_pass.stdout | trim }}"
+      no_log: true
+
+    - name: Wait for SSH to become available
+      ansible.builtin.wait_for_connection:
+        delay: 5
+        timeout: 180
+
+    # -----------------------------------------------------------------
+    # 1. パッケージのインストール
+    #    インストール中にサービスが自動起動すると、53番が衝突して失敗することがある
+    #    (権威サーバの既定は0.0.0.0:53、systemd-resolvedも53番を使う)。
+    #    policy-rc.d で自動起動を止め、設定を置いてから明示的に起動する
+    # -----------------------------------------------------------------
+    - name: Install packages without starting the services
+      block:
+        - name: Block service autostart during package installation
+          ansible.builtin.copy:
+            dest: /usr/sbin/policy-rc.d
+            owner: root
+            group: root
+            mode: "0755"
+            content: |
+              #!/bin/sh
+              exit 101
+
+        - name: Install PowerDNS (authoritative, recursor, SQLite3 backend) and dig
+          ansible.builtin.apt:
+            name:
+              - pdns-server
+              - pdns-backend-sqlite3
+              - pdns-recursor
+              - sqlite3
+              - bind9-dnsutils
+            state: present
+            update_cache: true
+      always:
+        - name: Allow service autostart again
+          ansible.builtin.file:
+            path: /usr/sbin/policy-rc.d
+            state: absent
+
+    # -----------------------------------------------------------------
+    # 2. SQLite データベースの初期化
+    # -----------------------------------------------------------------
+    - name: Initialize the PowerDNS SQLite schema
+      ansible.builtin.shell: |
+        sqlite3 {{ pdns_db }} < /usr/share/doc/pdns-backend-sqlite3/schema.sqlite3.sql
+        chown -R pdns:pdns /var/spool/powerdns
+        chmod 640 {{ pdns_db }}
+      args:
+        creates: "{{ pdns_db }}"
+
+    # -----------------------------------------------------------------
+    # 3. 設定ファイルの配置
+    # -----------------------------------------------------------------
+    - name: Deploy pdns.conf (authoritative server)
+      ansible.builtin.copy:
+        dest: "{{ pdns_config_dir }}/pdns.conf"
+        owner: root
+        group: pdns # systemdのunitがpdnsユーザで起動するため、読めるようにする
+        mode: "0640"
+        content: |
+          launch=gsqlite3
+          gsqlite3-database={{ pdns_db }}
+
+          # 権威サーバは{{ auth_port }}番。53番はRecursorが受ける
+          local-address=0.0.0.0
+          local-port={{ auth_port }}
+
+          # RFC 2136(動的更新)。LAN内からだけ受け、ゾーン側でTSIG署名も必須にする
+          dnsupdate=yes
+          allow-dnsupdate-from={{ lan_cidr }}
+          master=yes
+
+          # 新しいゾーンのSOA。最後の値は否定応答のキャッシュ時間(秒)
+          default-soa-content=ns1.@ hostmaster.@ 0 10800 3600 604800 60
+      notify: Restart pdns
+
+    - name: Deploy recursor.conf
+      ansible.builtin.copy:
+        dest: "{{ pdns_config_dir }}/recursor.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          config-dir={{ pdns_config_dir }}
+          include-dir={{ pdns_config_dir }}/recursor.d
+          hint-file=/usr/share/dns/root.hints
+          lua-config-file={{ pdns_config_dir }}/recursor.lua
+          public-suffix-list-file=/usr/share/publicsuffix/public_suffix_list.dat
+          quiet=yes
+          security-poll-suffix=
+
+          local-address={{ container_ip }}
+          local-port=53
+          allow-from={{ lan_cidr }}
+
+          # LANのゾーンは、同じLXCの権威サーバへ転送する。それ以外は上位のDNSへ
+          # (Ansibleのテンプレートは、for文などの制御タグの直後の改行を消す(trim_blocks)。
+          #  for文で1行を作ると、次の行とつながってしまうため、式(join)で作る)
+          forward-zones={{ lan_domains | map('regex_replace', '$', '=127.0.0.1:' ~ auth_port) | join(',') }}
+          forward-zones-recurse=.={{ upstream_dns }}
+      notify: Restart pdns-recursor
+
+    - name: Deploy recursor.lua (root keys and the negative trust anchor)
+      ansible.builtin.copy:
+        dest: "{{ pdns_config_dir }}/recursor.lua"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          -- Debian default Lua configuration file for PowerDNS Recursor
+          dofile("/usr/share/pdns-recursor/lua-config/rootkeys.lua")
+
+          -- 私設ゾーンはDNSSECで証明できないため、検証の対象から外す(外さないとSERVFAILになる)
+          {% for d in lan_domains %}
+          addNTA("{{ d }}", "private zone")
+          {% endfor %}
+      notify: Restart pdns-recursor
+
+    # -----------------------------------------------------------------
+    # 4. ゾーン、レコード、TSIG鍵(pdnsutil。pdns.conf を読むので、設定の後に行う)
+    # -----------------------------------------------------------------
+    - name: List existing zones
+      ansible.builtin.command: pdnsutil list-all-zones
+      register: zone_list
+      changed_when: false
+
+    - name: Create the LAN zone
+      ansible.builtin.command: pdnsutil create-zone {{ item }} ns1.{{ item }}
+      loop: "{{ lan_domains }}"
+      when: item not in (zone_list.stdout_lines | map('regex_replace', '[.]$', '') | list)
+
+    - name: Set A records
+      ansible.builtin.command: >-
+        pdnsutil replace-rrset {{ item.0 }} {{ item.1.key }} A 300 {{ item.1.value }}
+      loop: "{{ lan_domains | product(dns_records | dict2items) | list }}"
+      loop_control:
+        label: "{{ item.0 }}: {{ item.1.key }}"
+      changed_when: false
+
+    - name: List TSIG keys
+      ansible.builtin.command: pdnsutil list-tsig-keys
+      register: tsig_list
+      changed_when: false
+      no_log: true
+
+    # 鍵が無い、または秘密が違うときは、いったん削除して入れ直す(鍵の更新にも使える)
+    - name: Remove the TSIG key when it is missing or different
+      ansible.builtin.command: pdnsutil delete-tsig-key {{ tsig_name }}
+      when: tsig_secret not in tsig_list.stdout
+      failed_when: false
+      no_log: true
+
+    - name: Import the TSIG key from pass
+      ansible.builtin.command: pdnsutil import-tsig-key {{ tsig_name }} {{ tsig_algorithm }} {{ tsig_secret }}
+      when: tsig_secret not in tsig_list.stdout
+      no_log: true
+
+    - name: Require the TSIG key (and the LAN) for dynamic updates
+      ansible.builtin.command: pdnsutil set-meta {{ item.0 }} {{ item.1.key }} {{ item.1.value }}
+      loop: >-
+        {{ lan_domains | product([
+          { 'key': 'TSIG-ALLOW-DNSUPDATE', 'value': tsig_name},
+          { 'key': 'ALLOW-DNSUPDATE-FROM', 'value': lan_cidr}
+        ]) | list }}
+      loop_control:
+        label: "{{ item.0 }}: {{ item.1.key }}"
+      changed_when: false
+
+    # pdnsutil を root で実行したため、DB関連ファイルの所有者を戻しておく
+    - name: Make sure the pdns user owns the database directory
+      ansible.builtin.file:
+        path: /var/spool/powerdns
+        state: directory
+        recurse: true
+        owner: pdns
+        group: pdns
+
+    # -----------------------------------------------------------------
+    # 5. サービスの起動と有効化
+    # -----------------------------------------------------------------
+    - name: Enable and start the services
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - pdns
+        - pdns-recursor
+
+    - name: Apply configuration changes now
+      ansible.builtin.meta: flush_handlers
+
+    # -----------------------------------------------------------------
+    # 6. 動作確認
+    # -----------------------------------------------------------------
+    - name: Check that the authoritative server answers for the LAN zone
+      ansible.builtin.command: dig +short +norec -p {{ auth_port }} @127.0.0.1 SOA {{ lan_domain }}
+      register: dig_auth
+      until: dig_auth.stdout | length > 0
+      retries: 10
+      delay: 2
+      changed_when: false
+
+    - name: Check that the recursor resolves the LAN zone (forwarding and the NTA)
+      ansible.builtin.command: dig +short @{{ container_ip }} SOA {{ lan_domain }}
+      register: dig_rec
+      until: dig_rec.stdout | length > 0
+      retries: 10
+      delay: 2
+      changed_when: false
+
+    - name: Confirm successful startup
+      ansible.builtin.debug:
+        msg: "PowerDNSが起動しました(ゾーン {{ lan_domain }} のSOA: {{ dig_rec.stdout | trim }})。"
+
+  handlers:
+    - name: Restart pdns
+      ansible.builtin.service:
+        name: pdns
+        state: restarted
+
+    - name: Restart pdns-recursor
+      ansible.builtin.service:
+        name: pdns-recursor
+        state: restarted

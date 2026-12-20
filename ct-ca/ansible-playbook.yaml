@@ -1,0 +1,277 @@
+---
+# CA用LXCに、step-ca(私設CA。中間CAとして動作)を構築・起動する
+#
+# 実行: ansible-playbook -i generated/inventory.ini ansible-playbook.yaml
+#       (generated/ は tofu apply で作られる)
+#
+# 前提: ./pki/bundle/ に、pki/init-ca-bundle.sh で作ったバンドルがあること
+#       (ルートCAの秘密鍵は含まれない。含まれている場合は、このplaybookが中止する)
+
+- name: Deploy step-ca (private CA) on Docker inside LXC
+  hosts: target
+  gather_facts: false
+
+  vars_files:
+    - 10_terraform.auto.tfvars.json # 直接指定した値(lxc_settings, service_settings など)
+    - generated/vars.yaml   # OpenTofuが生成した値(container_ip)
+
+  vars:
+    compose_dir: /opt/step-ca
+    step_dir: /var/data/step
+    bundle_dir: "{{ playbook_dir }}/pki/bundle"
+    # Docker Hub の smallstep/step-ca のタグ(GitHubのリリース番号と同じ。先頭に v は付かない)
+    step_ca_version: "0.30.2"
+    # コンテナ内の step ユーザ(公式イメージでは UID/GID 1000)
+    step_uid: 1000
+    step_gid: 1000
+    # LXCで公開するポート(コンテナ内は 9000)
+    ca_host_port: 443
+    # ACMEでホスト名(DNS名)の証明書を発行するとき、CAがその名前を引けるようにする
+    # (CA用LXCのDNSは外部DNSのため、LAN内の名前は引けない)。IPアドレスだけの証明書なら不要
+    # 例: ["ct-mail:10.0.xx.xx", "mail.home.arpa:10.0.xx.xx"]
+    ca_extra_hosts: []
+
+    # ---- ca.json に tfvars から組み立てて入れる値 ----
+    # 10_terraform.auto.tfvars.json の service_settings.ca で指定する(省略可)
+    #   "service_settings": {
+    #     "ca": {
+    #       "extra_dns_names": [],                   # dnsNames に追加する名前
+    #       "policy": {
+    #         "allow_dns": ["*.example.local"],      # 発行を許可するDNS名(ワイルドカード可)
+    #         "allow_ip": ["10.0.0.0/16"]          # 発行を許可するIP(CIDR可)
+    #       }
+    #     }
+    #   }
+    ca_settings: "{{ (service_settings | default({})).get('ca', {}) }}"
+    # CA自身のTLS証明書に入る名前(127.0.0.1・localhost・LXCのIP・FQDN + 追加分)
+    ca_dns_names: >-
+      {{ ['127.0.0.1', 'localhost', container_ip,
+          lxc_settings.hostname ~ '.' ~ lxc_settings.net.ip_domain]
+         + ca_settings.get('extra_dns_names', []) }}
+    # 発行ポリシー(allow_dns / allow_ip が両方空なら、ポリシーは追加しない)
+    ca_policy_cfg: "{{ ca_settings.get('policy', {}) }}"
+    ca_policy_allow: >-
+      {{ ({'dns': ca_policy_cfg.allow_dns} if ca_policy_cfg.get('allow_dns') else {})
+         | combine({'ip': ca_policy_cfg.allow_ip} if ca_policy_cfg.get('allow_ip') else {}) }}
+
+    bundle_files:
+      - { path: certs/root_ca.crt, mode: "0644" }
+      - { path: certs/intermediate_ca.crt, mode: "0644" }
+      - { path: config/ca.json, mode: "0644" }
+      - { path: config/defaults.json, mode: "0644" }
+      - { path: secrets/intermediate_ca_key, mode: "0600" }
+      - { path: secrets/password, mode: "0600" }
+
+  tasks:
+    # -----------------------------------------------------------------
+    # 0. 事前確認
+    # -----------------------------------------------------------------
+    - name: Check bundle files on the controller
+      ansible.builtin.stat:
+        path: "{{ bundle_dir }}/{{ item.path }}"
+      delegate_to: localhost
+      become: false
+      loop: "{{ bundle_files }}"
+      loop_control:
+        label: "{{ item.path }}"
+      register: bundle_check
+
+    - name: Fail if bundle files are missing
+      ansible.builtin.assert:
+        that: bundle_check.results | rejectattr('stat.exists') | list | length == 0
+        fail_msg: >-
+          {{ bundle_dir }} にバンドルが揃っていません。
+          pki/ で ./init-ca-bundle.sh を実行してください。
+
+    - name: Look for a root CA private key in the bundle
+      ansible.builtin.find:
+        paths: "{{ bundle_dir }}"
+        patterns: "root_ca_key*,root*.key"
+        recurse: true
+      delegate_to: localhost
+      become: false
+      register: root_key_found
+
+    - name: Fail if the root CA private key is in the bundle
+      ansible.builtin.assert:
+        that: root_key_found.matched == 0
+        fail_msg: >-
+          バンドルにルートCAの秘密鍵が含まれています。ルートCAの秘密鍵はCA用LXCに置かないでください。
+          該当ファイルを取り除いてから再実行してください。
+
+    - name: Wait for SSH to become available
+      ansible.builtin.wait_for_connection:
+        delay: 5
+        timeout: 180
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    # -----------------------------------------------------------------
+    # 1. Docker(公式リポジトリ)のセットアップ
+    # -----------------------------------------------------------------
+    - name: Install Docker prerequisites
+      ansible.builtin.apt:
+        name:
+          - curl
+          - gnupg
+          - ca-certificates
+        state: present
+        update_cache: true
+
+    - name: Create keyrings directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download Docker GPG key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Add Docker repository
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc]
+          https://download.docker.com/linux/ubuntu
+          {{ ansible_facts['distribution_release'] }} stable
+        filename: docker
+        state: present
+
+    - name: Install Docker Engine and Compose plugin
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+
+    - name: Ensure Docker is enabled and running
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    # -----------------------------------------------------------------
+    # 2. step-ca のデータディレクトリとバンドルの配置
+    # -----------------------------------------------------------------
+    - name: Create step-ca directories
+      ansible.builtin.file:
+        path: "{{ step_dir }}/{{ item.path }}"
+        state: directory
+        owner: "{{ step_uid }}"
+        group: "{{ step_gid }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "", mode: "0750" }
+        - { path: certs, mode: "0755" }
+        - { path: config, mode: "0755" }
+        - { path: secrets, mode: "0700" }
+        - { path: db, mode: "0700" }
+      loop_control:
+        label: "{{ item.path | default('(root)') }}"
+
+    - name: Deploy bundle files (certs, config, secrets)
+      ansible.builtin.copy:
+        src: "{{ bundle_dir }}/{{ item.path }}"
+        dest: "{{ step_dir }}/{{ item.path }}"
+        owner: "{{ step_uid }}"
+        group: "{{ step_gid }}"
+        mode: "{{ item.mode }}"
+      # config/ca.json は、次のタスクで dnsNames と policy を組み立てて配置する
+      loop: "{{ bundle_files | rejectattr('path', 'equalto', 'config/ca.json') | list }}"
+      loop_control:
+        label: "{{ item.path }}"
+      register: bundle_result
+      no_log: "{{ item.path.startswith('secrets/') }}"
+
+    - name: Check the CA policy settings
+      ansible.builtin.assert:
+        that: (ca_policy_allow | length) in [0, 2]
+        fail_msg: >-
+          service_settings.ca.policy の allow_dns と allow_ip は、両方指定するか両方省略してください。
+          片方だけだと、もう一方の種類の名前(DNS名またはIP)がすべて拒否されます。
+
+    - name: Build ca.json (dnsNames, dnsResolver, policy and ACME challenges generated from tfvars)
+      ansible.builtin.set_fact:
+        ca_json_new: >-
+          {{ ca_base
+             | combine({'dnsNames': ca_dns_names})
+             | combine({'dnsResolver': ca_settings.dns_resolver} if ca_settings.get('dns_resolver') else {})
+             | combine({'authority': ca_authority_patch}, recursive=true) }}
+      vars:
+        ca_base: "{{ lookup('file', bundle_dir ~ '/config/ca.json') | from_json }}"
+        ca_acme_challenges: "{{ ca_settings.get('acme_challenges', ['http-01', 'dns-01']) }}"
+        # ACME以外のプロビジョナはそのまま、ACMEだけ challenges を差し替える(並びはACMEが後ろになる)
+        ca_provisioners: >-
+          {{ (ca_base.authority.provisioners | rejectattr('type', 'equalto', 'ACME') | list)
+             + (ca_base.authority.provisioners | selectattr('type', 'equalto', 'ACME')
+                | map('combine', {'challenges': ca_acme_challenges}) | list) }}
+        ca_authority_patch: >-
+          {{ ({'policy': {'x509': {'allow': ca_policy_allow}}} if ca_policy_allow else {})
+             | combine({'provisioners': ca_provisioners}) }}
+
+    - name: Deploy ca.json
+      ansible.builtin.copy:
+        content: "{{ ca_json_new | to_nice_json(indent=4, sort_keys=False) }}\n"
+        dest: "{{ step_dir }}/config/ca.json"
+        owner: "{{ step_uid }}"
+        group: "{{ step_gid }}"
+        mode: "0644"
+      register: ca_json_result
+      diff: false
+
+    # -----------------------------------------------------------------
+    # 3. Composeの配置と起動
+    # -----------------------------------------------------------------
+    - name: Create compose project directory
+      ansible.builtin.file:
+        path: "{{ compose_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Deploy docker-compose.yml
+      ansible.builtin.template:
+        src: docker-compose.yml.j2
+        dest: "{{ compose_dir }}/docker-compose.yml"
+        owner: root
+        group: root
+        mode: "0644"
+      register: compose_result
+
+    # 設定・鍵・composeが変わったときだけ再作成する(step-caは起動時にファイルを読む)
+    - name: Start step-ca via Docker Compose
+      community.docker.docker_compose_v2:
+        project_src: "{{ compose_dir }}"
+        state: present
+        recreate: "{{ 'always' if (bundle_result.changed or ca_json_result.changed or compose_result.changed) else 'auto' }}"
+
+    # -----------------------------------------------------------------
+    # 4. 起動確認
+    # -----------------------------------------------------------------
+    - name: Wait for step-ca to become healthy (verified with the root CA certificate)
+      ansible.builtin.uri:
+        url: "https://127.0.0.1:{{ ca_host_port }}/health"
+        ca_path: "{{ step_dir }}/certs/root_ca.crt"
+        return_content: true
+      register: ca_health
+      until: ca_health.status == 200
+      retries: 30
+      delay: 2
+
+    - name: Confirm successful startup
+      ansible.builtin.debug:
+        msg: "step-ca が起動しました(health: {{ ca_health.content | trim }})。"
+
+  handlers:
+    - name: Restart docker
+      ansible.builtin.service:
+        name: docker
+        state: restarted

@@ -1,0 +1,25 @@
+# OpenTofu
+.terraform/
+.terraform.lock.hcl
+terraform.tfstate
+terraform.tfstate.*
+terraform.tfstate.d/
+
+# 秘密の値(実ファイルは各自で作る。*.example だけを公開する)
+*.secret.*
+!*.secret.*.example
+10_repository.json
+
+# ct-ca の PKI(鍵・パスワード・発行した証明書)
+ct-ca/pki/ca/
+ct-ca/pki/admin/
+ct-ca/pki/bundle/
+ct-ca/pki/issued/
+
+# nodeapp
+.nodeapp-plan
+generated/
+node_modules/
+*.db
+*.db-*
+ct-nodesv-template/app/data/
