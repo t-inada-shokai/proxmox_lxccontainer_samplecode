@@ -349,6 +349,7 @@
       ansible.builtin.uri:
         url: "http://127.0.0.1:{{ web_port }}/"
         status_code: [200, 302]
+      check_mode: false
       register: gitea_web_check
       until: gitea_web_check.status in [200, 302]
       retries: "{{ (timeout_seconds / 2) | int }}"
@@ -360,6 +361,7 @@
         url: "https://{{ gitea_fqdn }}/api/healthz"
         ca_path: "{{ caddy_dir }}/etc/root_ca.crt"
         status_code: [200]
+      check_mode: false
       register: gitea_https_check
       until: gitea_https_check.status == 200
       retries: "{{ (timeout_seconds / 2) | int }}"
