@@ -4,14 +4,14 @@
 #   ./issue-cert.sh <名前> <SAN> [<SAN> ...]
 #   ./issue-cert.sh --from-tfvars
 #
-#   例: ./issue-cert.sh mail-lxc IP:10.0.2.4 DNS:mail.example.local
+#   例: ./issue-cert.sh mail-lxc IP:10.0.2.9 DNS:mail.example.local
 #
 # SANは「IP:」「DNS:」を付けても、付けなくてもよい。クライアントが接続に使うIP/ホスト名を、すべて入れること。
 # 発行できるのは、CAの発行ポリシー(tfvars の service_settings.ca.policy)に合う名前だけ。
 #
 # --from-tfvars: ../10_terraform.auto.tfvars.json の service_settings.ca.pki.issue に書いた
 #   証明書を、まとめて発行する(発行済みのものは飛ばす)。書き方:
-#     "issue": [ { "name": "mail-lxc", "sans": ["IP:10.0.2.4", "DNS:mail.example.local"] } ]
+#     "issue": [ { "name": "mail-lxc", "sans": ["IP:10.0.2.9", "DNS:mail.example.local"] } ]
 #
 # 設定(環境変数 > ./ca.env > ../10_terraform.auto.tfvars.json > 既定値):
 #   STEP_CA_URL                      CAのURL(tfvars の lxc_settings.net.ip_address から https://<IP> を作る)
@@ -55,7 +55,7 @@ if [[ -z "${STEP_CA_URL:-}" ]]; then
         STEP_CA_URL="https://${ip_cidr%%/*}"
     fi
 fi
-[[ -n "${STEP_CA_URL:-}" ]] || die "STEP_CA_URL を設定してください(例: https://10.0.2.5)"
+[[ -n "${STEP_CA_URL:-}" ]] || die "STEP_CA_URL を設定してください(例: https://10.0.2.4)"
 STEP_ROOT="${STEP_ROOT:-./ca/ca.crt}"
 STEP_PROVISIONER="${STEP_PROVISIONER:-$(tfv service_settings.ca.pki.provisioner admin)}"
 PROVISIONER_PASS_ENTRY="${PROVISIONER_PASS_ENTRY:-$(tfv service_settings.ca.pki.pass.provisioner)}"

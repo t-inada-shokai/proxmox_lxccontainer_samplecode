@@ -116,7 +116,7 @@
         fail_msg: >-
           名前を解決できません({{ dns_check.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | join(', ') }})。
           ct-dns に登録されているか(このディレクトリで ./entry-dns.sh -c {{ gitea_fqdn }})と、
-          tfvars の ip_dns に ct-dns(10.0.2.6)が入っているかを確認してください。
+          tfvars の ip_dns に ct-dns(10.0.2.3)が入っているかを確認してください。
 
     - name: Install Docker prerequisites
       ansible.builtin.apt:

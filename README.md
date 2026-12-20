@@ -21,8 +21,8 @@
 | `ct-gitea/` | Gitea + PostgreSQL(Docker Compose) | 第4回 |
 | `ct-dns/` | PowerDNS(Recursor :53 + Authoritative :5300、ACME 用 TSIG) | 第5回 |
 | `ct-ca/` | step-ca の私設 CA(ACME)。`pki/` はルート CA と中間 CA を作るスクリプト | 第6回 |
-| `ct-mssqlserver/` | SQL Server 2025 を LXC で(ZFS データセット、レプリケーション) | 第9回 |
-| `ct-nodesv-template/` | Node.js アプリ用コンテナの雛形(`./nodeapp deploy dev` で配置、nginx + certbot) | 番外編 |
+| `ct-mssqlserver/` | SQL Server 2025 を LXC で(ZFS データセット、レプリケーション) | 番外編1 |
+| `ct-nodesv-template/` | Node.js アプリ用コンテナの雛形(`./nodeapp deploy dev` で配置、nginx + certbot) | 番外編2 |
 
 各 `ct-*` ディレクトリは、実際には 1 つずつ別の Git リポジトリ(git-crypt で秘密の値を暗号化)として管理しています。
 

@@ -12,7 +12,7 @@
 #
 # 例:
 #   ./entry-dns.sh
-#   ./entry-dns.sh ct-mail.example.local 10.0.2.4
+#   ./entry-dns.sh ct-mail.example.local 10.0.2.9
 #   ./entry-dns.sh -d ct-mail.example.local
 #
 # 前提:
@@ -26,7 +26,7 @@ set -euo pipefail
 umask 077
 
 # --- 設定項目 ---
-DNS_SERVER="${DNS_SERVER:-10.0.2.6}"             # ct-dns
+DNS_SERVER="${DNS_SERVER:-10.0.2.3}"             # ct-dns
 DNS_PORT="${DNS_PORT:-5300}"                       # 権威サーバのポート(53番はRecursorなので使わない)
 TSIG_NAME="${TSIG_NAME:-acme-update}"              # ゾーンに紐づけたTSIG鍵の名前
 TSIG_ALGORITHM="${TSIG_ALGORITHM:-hmac-sha256}"
