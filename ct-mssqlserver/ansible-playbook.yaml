@@ -371,7 +371,7 @@
               - (mssql_memory_limit_mb | int) >= 1024
               - (mssql_memory_limit_mb | int) <= (performance_settings.memory_mb | int) - 384
             fail_msg: >-
-              service_settings.mssql.memory_limit_mb={{ mssql_memory_limit_mb }} は、
+              mssql_settings.memory_limit_mb={{ mssql_memory_limit_mb }} は、
               1024 以上、かつコンテナの割り当て {{ performance_settings.memory_mb }}MB より 384MB 以上小さくしてください。
 
         - name: Read current memory limit from mssql.conf
