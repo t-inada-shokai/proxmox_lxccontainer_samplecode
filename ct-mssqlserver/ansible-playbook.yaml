@@ -120,6 +120,33 @@
       ansible.builtin.setup:
 
     # -----------------------------------------------------------------
+    # -0.5 CPU の割り当ての確認（2026-12-21 の起動障害の再発防止）
+    #   SQL Server(SQLPAL)は CPU 0 から順に使う前提で初期化し、使えない CPU があると
+    #   "sqlpalstubs.cpp Line=887" の ASSERT で落ちる。Proxmox の cores 指定では CPU が
+    #   番号で割り当てられ(例: 2-3)、この状態になりうる。ホストの全コア数を cores に指定すれば起きない。
+    # -----------------------------------------------------------------
+    - name: Check that every visible CPU can be used (cpuset)
+      ansible.builtin.shell: |
+        n=$(grep -c ^processor /proc/cpuinfo)
+        for i in $(seq 0 $((n - 1))); do
+          taskset -c "$i" /bin/true 2>/dev/null || { echo "CPU $i は使えません(cpuset.cpus.effective=$(cat /sys/fs/cgroup/cpuset.cpus.effective))"; exit 1; }
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+      register: cpu_check
+
+    - name: Fail if the CPU assignment does not start from CPU 0
+      ansible.builtin.fail:
+        msg: >-
+          {{ cpu_check.stdout }}。
+          コンテナに割り当てられた CPU が 0 から始まっていないため、SQL Server が起動できません。
+          10_terraform.auto.tfvars.json の performance_settings.cpu_cores をホストの全コア数にして tofu apply し、
+          コンテナを再起動してください（ホストで pct reboot {{ lxc_settings.vm_id }}）。
+      when: cpu_check.rc != 0
+
+    # -----------------------------------------------------------------
     # 0. パッケージのインストール（setup は通常モードでは実行しない）
     # -----------------------------------------------------------------
     - name: Install prerequisites
