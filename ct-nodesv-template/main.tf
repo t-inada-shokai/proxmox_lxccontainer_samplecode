@@ -2,7 +2,7 @@ terraform {
   required_providers {
     proxmox = {
       source  = "bpg/proxmox"
-      version = "~> 0.60.1"
+      version = "~> 0.125.2"
     }
     # inventory.ini / vars.yaml の生成に使用(これまでは暗黙に解決されていた)
     local = {
