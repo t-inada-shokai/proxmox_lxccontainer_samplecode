@@ -93,6 +93,7 @@ resource "proxmox_virtual_environment_container" "lxc" {
 
     ignore_changes = [
       operating_system,
+      start_on_boot, # Proxmox 側で有効にした自動起動を apply で戻さない(第0回の運用ルール)
       unprivileged,
       initialization[0].user_account,
     ]

@@ -118,6 +118,7 @@ resource "proxmox_virtual_environment_container" "lxc" {
     # テンプレートの変更や、データボリュームの表記の差で、作り直しが計画されないようにする
     ignore_changes = [
       operating_system,
+      start_on_boot, # Proxmox 側で有効にした自動起動を apply で戻さない(第0回の運用ルール)
       mount_point,
     ]
   }
