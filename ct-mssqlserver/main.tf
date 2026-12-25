@@ -90,12 +90,13 @@ resource "proxmox_virtual_environment_container" "lxc" {
   start_on_boot = false
   started       = true
 
-  # SQL Server(SQLPAL)は CPU 0 が使えないと起動に失敗する。cores をホストの全コア数より少なくすると、
-  # Proxmox が CPU を番号で割り当て(例: 2-3)、起動のたびに変わりうる(2026-12-21 の障害)。
-  # このため cpu_cores はホストの全コア数にする。cpulimit は、bpg/proxmox 0.60 系が状態を読めず plan が止まるので使わない
-  # (0.116.1 で修正。0.101.0 以降なら cpu.limit も使える)。
+  # SQL Server(SQLPAL)は CPU 0 が使えないと起動に失敗する。cores を指定すると、Proxmox が CPU を
+  # 番号で割り当て(例: 2-3)、起動のたびに変わりうる(2026-12-21 の障害)。
+  # このため cores は設定しない(cpu_cores = 0 で Proxmox の cores 設定を削除し、ホストの全 CPU を使える状態にする)。
+  # 使う量は cpu_limit(Proxmox の cpulimit。CPU 何個分まで使うか)で抑える。bpg/proxmox 0.116.1 以降が必要。
   cpu {
     cores = var.performance_settings.cpu_cores
+    limit = var.performance_settings.cpu_limit
   }
 
   memory {

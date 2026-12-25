@@ -45,7 +45,8 @@ variable "lxc_settings" {
 variable "performance_settings" {
   type = object({
     memory_mb = optional(number, 512) # unit: MB
-    cpu_cores = optional(number, 1)
+    cpu_cores = optional(number, 1) # 0 = cores を設定しない(ホストの全 CPU)
+    cpu_limit = optional(number, 0) # Proxmox の cpulimit。0 = 制限なし
     hdd_size = optional(number, 8) # unit: GB (ルートファイルシステム)
     data_size = optional(number, 1) # unit: GB (/var/data のボリューム)
     data_backup = optional(bool, true) # データボリュームをvzdumpの対象にする
