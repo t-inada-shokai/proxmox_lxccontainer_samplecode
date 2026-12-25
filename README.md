@@ -23,6 +23,9 @@
 | `ct-ca/` | step-ca の私設 CA(ACME)。`pki/` はルート CA と中間 CA を作るスクリプト | 第6回 |
 | `ct-mssqlserver/` | SQL Server 2025 を LXC で(ZFS データセット、レプリケーション) | 番外編1 |
 | `ct-nodesv-template/` | Node.js アプリ用コンテナの雛形(`./nodeapp deploy dev` で配置、nginx + certbot) | 番外編2 |
+| すべての `ct-*/main.tf` | bpg/proxmox プロバイダを `~> 0.125.2` に更新、`ignore_changes` に `start_on_boot` | 番外編4 |
+
+※記事の番外編3は、ストレージのみの話でコードはありません。
 
 各 `ct-*` ディレクトリは、実際には 1 つずつ別の Git リポジトリ(git-crypt で秘密の値を暗号化)として管理しています。
 
@@ -46,7 +49,7 @@
 
 ## 動作環境
 
-- Proxmox VE 9、OpenTofu + bpg/proxmox プロバイダ、Ansible(ansible.builtin のみ)
+- Proxmox VE 9、OpenTofu + bpg/proxmox プロバイダ(`~> 0.125.2`)、Ansible(ansible.builtin のみ)
 - 秘密の管理: GPG、pass、git-crypt
 
 ## ライセンス
