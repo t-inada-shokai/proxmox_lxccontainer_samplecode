@@ -48,6 +48,7 @@ resource "proxmox_virtual_environment_container" "lxc" {
   }
 
   features {
+    nesting = true # Ubuntu 24.04 の systemd 用
   }
 
   operating_system {
