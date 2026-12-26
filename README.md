@@ -24,6 +24,7 @@
 | `ct-mssqlserver/` | SQL Server 2025 を LXC で(ZFS データセット、レプリケーション) | 番外編1 |
 | `ct-nodesv-template/` | Node.js アプリ用コンテナの雛形(`./nodeapp deploy dev` で配置、nginx + certbot) | 番外編2 |
 | すべての `ct-*/main.tf` | bpg/proxmox プロバイダを `~> 0.125.2` に更新、`ignore_changes` に `start_on_boot` | 番外編4 |
+| すべての `ct-*/main.tf` | `migrate = true` を追加(`node_name` を変えたとき、コンテナを作り直さずに移す) | 番外編5 |
 
 ※記事の番外編3は、ストレージのみの話でコードはありません。
 

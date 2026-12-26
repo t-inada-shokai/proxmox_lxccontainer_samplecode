@@ -84,6 +84,7 @@ resource "terraform_data" "data_zfs" {
 
 resource "proxmox_virtual_environment_container" "lxc" {
   node_name     = var.node_settings.node_name
+  migrate       = true # node_name を変えたとき、作り直さずに移す(停止時間あり)
   vm_id         = var.lxc_settings.vm_id
   description   = var.lxc_settings.description
   unprivileged  = true
